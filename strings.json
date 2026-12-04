@@ -70,11 +70,11 @@
       },
       "limits": {
         "title": "Flow limits & burner state",
-        "description": "Flow limits are hard safety bounds: no automatic write (including the 45 °C fallback) goes outside them; out-of-range advice is rejected. Q-01 / Q-02 / Q-21 were verified by the user on 2026-12-03. {details}",
+        "description": "Flow limits are hard safety bounds: no automatic write (including the 45 °C fallback) goes outside them; out-of-range advice is rejected. {details}",
         "data": {
           "flow_min": "P-08 Flow minimum (°C)",
           "flow_max": "P-09 Flow maximum (°C)",
-          "burner_semantics_verified": "Burner state meaning verified (FR-14)"
+          "burner_semantics_verified": "Burner state meaning verified"
         },
         "data_description": {
           "flow_min": "Lowest flow temperature automatic control may set; at least 45 °C and no higher than the maximum. Above 45 °C disables the fallback.",

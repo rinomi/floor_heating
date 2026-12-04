@@ -70,11 +70,11 @@
       },
       "limits": {
         "title": "出水上下限与燃烧状态",
-        "description": "出水上下限是硬性安全边界：所有自动下发（含 45°C 异常回退）都不会越出此范围，越界的建议直接拒绝。Q-01 / Q-02 / Q-21 已于 2026-12-03 由用户核实。{details}",
+        "description": "出水上下限是硬性安全边界：所有自动下发（含 45°C 异常回退）都不会越出此范围，越界的建议直接拒绝。{details}",
         "data": {
           "flow_min": "P-08 出水下限 (°C)",
           "flow_max": "P-09 出水上限 (°C)",
-          "burner_semantics_verified": "已核实燃烧状态含义（FR-14）"
+          "burner_semantics_verified": "已核实燃烧状态含义"
         },
         "data_description": {
           "flow_min": "自动控制允许下发的最低出水温度，不得低于 45°C 或高于上限；若高于 45°C，异常回退将不可用。",
