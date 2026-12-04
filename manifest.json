@@ -1,0 +1,23 @@
+{
+  "domain": "floor_heating",
+  "name": "地暖锅炉自动控制",
+  "codeowners": ["@rinomi"],
+  "config_flow": true,
+  "dependencies": [
+    "recorder",
+    "http",
+    "persistent_notification"
+  ],
+  "documentation": "https://github.com/rinomi/floor_heating",
+  "integration_type": "service",
+  "iot_class": "calculated",
+  "issue_tracker": "https://github.com/rinomi/floor_heating/issues",
+  "requirements": [],
+  "single_config_entry": false,
+  "version": "0.1.0",
+  "after_dependencies": [
+    "logbook",
+    "workday",
+    "weather"
+  ]
+}

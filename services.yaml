@@ -1,0 +1,30 @@
+generate_report:
+  fields:
+    entry_id:
+      selector:
+        config_entry:
+          integration: floor_heating
+    start:
+      selector:
+        datetime:
+    end:
+      selector:
+        datetime:
+run_daily_analysis:
+  fields:
+    entry_id:
+      selector:
+        config_entry:
+          integration: floor_heating
+run_calibration:
+  fields:
+    entry_id:
+      selector:
+        config_entry:
+          integration: floor_heating
+resume_writes:
+  fields:
+    entry_id:
+      selector:
+        config_entry:
+          integration: floor_heating

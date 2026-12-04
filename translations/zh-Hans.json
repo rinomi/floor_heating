@@ -1,0 +1,482 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "地暖锅炉自动控制",
+        "description": "初始校准通过（FR-17）、「采暖季总控」打开且「暂停自动控制」关闭时，集成才会对锅炉写操作；校准通过前只观察、不写入。\n\n**必填 3 项**：锅炉采暖 climate、普通模式出水设定回读、室外温度，缺一不能控制。其余均为可选，具体见各项下方说明。\n\n「采暖季总控」「暂停自动控制」「今天在家」「今天离家」「每日分析与自动调参」由本集成自动创建为开关实体（`switch.floor_heating_*`），无需另建 helper。",
+        "data": {
+          "climate_entity": "锅炉采暖 climate（必填）",
+          "setpoint_normal_entity": "普通模式出水设定回读（必填）",
+          "outdoor_entity": "室外温度（必填）",
+          "workday_entity": "工作日（可选，推荐）",
+          "weather_entity": "天气预报（可选，推荐）",
+          "setpoint_eco_entity": "节能模式出水设定回读（可选）",
+          "burner_entity": "锅炉燃烧状态（可选）",
+          "gas_entity": "燃气表累计读数（可选）",
+          "window_entity": "门窗状态（可选）",
+          "illuminance_entity": "南阳台照度（可选）",
+          "return_pipe_entity": "回水管壁温度（可选，仅记录）"
+        },
+        "data_description": {
+          "climate_entity": "林内锅炉的采暖实体。集成只会对它调用「开关采暖」和「设定出水温度」两种操作，不碰生活热水和其他设备。",
+          "setpoint_normal_entity": "锅炉上报的普通模式出水设定值（°C）。每次下发后以它确认锅炉是否真的执行，不依赖 climate 可能的乐观更新；没有它就无法确认写入。",
+          "outdoor_entity": "室外温度（°C），气候补偿曲线的主要输入：越冷出水越高。数据不可用或过期时暂停常规调节。",
+          "workday_entity": "判断工作日白天是否进入「离家」时段（降到离家目标室温以节能）。推荐选「中国工作日」集成的「今天是工作日」，支持法定节假日和调休补班。留空：永不进入离家时段，白天始终按舒适目标运行。",
+          "weather_entity": "带逐小时预报的天气实体。取当前室外温度与未来 2 小时逐小时预报的平均值计算出水，降温和回暖都能提前反映。留空：只用当前室外温度。",
+          "setpoint_eco_entity": "锅炉处于「节能」预设时的出水设定回读（°C）。留空：锅炉处于节能预设时无法确认写入结果。若始终使用普通模式可留空。",
+          "burner_entity": "锅炉燃烧状态。显示故障时停止下发；在选项「出水上下限与燃烧状态」中确认其含义后，每日分析才会统计燃烧时长和短周期。留空：不影响控制，但无法识别锅炉故障。",
+          "gas_entity": "燃气表累计读数（m³，含生活热水用气）。用于每日分析和报告的能耗与度日统计。留空：不影响控制，只是没有能耗数据。",
+          "window_entity": "门窗传感器（打开为「开」）。打开时暂停积分修正 30 分钟，避免把通风降温当成供热不足。留空：改为根据各室温传感器 10 分钟内的快速降温或回升推测开窗。",
+          "illuminance_entity": "照度传感器（lx）。白天持续明亮时标记「可能日照」，仅供每日分析剔除日照干扰，不影响实时控制。留空即可。",
+          "return_pipe_entity": "贴在回水管上的温度计（°C）。只记录到报告中供观察，不参与任何控制或分析。留空即可。"
+        }
+      },
+      "rooms": {
+        "title": "室温传感器",
+        "description": "请选择安装在远离燃气灶、电视、取暖器及阳光直射等热源位置的传感器；集成不识别局部热源。权重与用途可稍后在选项中修改。",
+        "data": {
+          "sensors": "室温传感器"
+        }
+      }
+    },
+    "error": {
+      "required": "必填",
+      "wrong_domain": "该项不允许此类实体",
+      "entity_not_found": "实体不存在",
+      "wrong_unit": "单位必须是 °C",
+      "no_control_sensor": "至少需要一个权重大于 0 的控制用室温传感器",
+      "invalid_params": "参数无效：{details}",
+      "climate_locked": "不能更改受控 climate，请新建一个配置条目",
+      "invalid_period": "开始时间必须早于结束时间",
+      "service_not_found": "通知服务不存在",
+      "duplicate": "该传感器已添加"
+    },
+    "abort": {
+      "already_configured": "该锅炉已由另一个配置条目控制"
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "选项",
+        "menu_options": {
+          "limits": "出水上下限与燃烧状态",
+          "control": "控制参数",
+          "advanced": "高级阈值（一般无需修改）",
+          "sensors": "室温传感器",
+          "entities": "实体",
+          "notify": "通知"
+        }
+      },
+      "limits": {
+        "title": "出水上下限与燃烧状态",
+        "description": "出水上下限是硬性安全边界：所有自动下发（含 45°C 异常回退）都不会越出此范围，越界的建议直接拒绝。Q-01 / Q-02 / Q-21 已于 2026-12-03 由用户核实。{details}",
+        "data": {
+          "flow_min": "P-08 出水下限 (°C)",
+          "flow_max": "P-09 出水上限 (°C)",
+          "burner_semantics_verified": "已核实燃烧状态含义（FR-14）"
+        },
+        "data_description": {
+          "flow_min": "自动控制允许下发的最低出水温度，不得低于 45°C 或高于上限；若高于 45°C，异常回退将不可用。",
+          "flow_max": "自动控制允许下发的最高出水温度，即地暖安全上限。木地板房间不宜过高。",
+          "burner_semantics_verified": "确认林内「燃烧状态」实体中「燃烧中」确实表示采暖点火、「热水加热」表示生活热水（可在只开采暖、只用热水时分别观察）。勾选后每日分析才统计点火次数、燃烧时长和短周期；不勾选不影响控制。"
+        }
+      },
+      "control": {
+        "title": "控制参数",
+        "description": "初始校准可能设置 P-04；接管后每日分析可自动调整 P-04 / P-05 / P-10（每天最多一步，相对最近一次手动设定或校准值有累计上限）；你手动修改后的值即成为新的基准。其余参数请谨慎调整，建议依据每日分析或报告修改。{details}",
+        "data": {
+          "curve_base": "P-04 室外 20°C 时的出水温度 (°C)",
+          "curve_slope": "P-05 室外每降 1°C 出水升高 (°C/°C)",
+          "ki": "P-06 积分系数 (°C/(°C·h))",
+          "integral_limit": "P-07 积分上下限 (°C)",
+          "heatup_rate": "P-10 回温速度 (°C/h)",
+          "comfort_tolerance": "P-11 到点容差及过热恢复偏移 (°C)",
+          "arrival_grace": "P-12 完整目标宽限时间 (min)",
+          "sensor_stale_hours": "P-13 室温读数不变判定疑似异常 (h)",
+          "target_change_notice": "P-14 目标累计变化提示阈值 (°C)",
+          "rinnai_min_write_interval": "P-15 林内写操作最短间隔 (min)",
+          "rinnai_max_writes_per_day": "P-16 滚动 24 小时写操作上限 (次)"
+        },
+        "data_description": {
+          "curve_base": "【初始校准；每日分析可自动调整，累计上限 ±3°C】气候补偿曲线的基准。调高则所有室外温度下的出水都升高同样度数；整体偏冷调高、整体偏热调低。请谨慎调整。",
+          "curve_slope": "【每日分析可自动调整，累计上限 ±0.3，需覆盖足够宽的室外温度】曲线斜率。越冷越不够热则调高，越冷越过热则调低。请谨慎调整。",
+          "ki": "积分修正的速度：室温持续低于目标时，每小时按「系数 × 偏差」慢慢加大出水。过大易振荡，过小修正慢。",
+          "integral_limit": "积分修正最多可把出水抬高或压低的度数，防止长期偏差累积过量。",
+          "heatup_rate": "【每日分析可自动调整，累计上限 ±0.2】预热用的回温速度估计。越小越早开始预热（偏舒适），越大越晚（偏节能）。",
+          "comfort_tolerance": "目标时刻允许低于目标的温差，也是舒适过热停供后的恢复偏移，并用于预热规划；默认 0.5°C。",
+          "arrival_grace": "目标时刻之后达到完整目标的宽限时间，也用于预热规划；默认 60 分钟，实际达标不能保证。",
+          "sensor_stale_hours": "室温传感器读数连续这么久完全不变，判为疑似掉线或没电，暂时不参与计算并通知。",
+          "target_change_notice": "目标室温累计改动超过该值时，额外提示曲线参数可能需要重新评估（任何改动都有基本提示）。",
+          "rinnai_min_write_interval": "保护林内账户：任意两次对锅炉的写操作至少间隔这么久，不得低于 20 分钟。",
+          "rinnai_max_writes_per_day": "保护林内账户：滚动 24 小时内对锅炉写操作的上限，不得高于 24 次。"
+        }
+      },
+      "advanced": {
+        "title": "高级阈值",
+        "description": "以下阈值（X-xx）用于判断、告警和统计，系统不会自动修改。一般保持默认；如需修改请谨慎，建议依据每日分析或报告。{details}",
+        "data": {
+          "target_shift_coef": "X-01 目标平移系数 (°C/°C)",
+          "window_drop_c": "X-02 开窗 / 关窗判定 10 分钟温度变化 (°C)",
+          "window_freeze_min": "X-03 开窗冻结时长 (min)",
+          "demand_stop_offset": "X-04 离家/睡眠停供阈值 (°C)",
+          "preheat_lookahead_h": "X-05 预热查看时长 (h)",
+          "input_stale_min": "X-06 必要输入过期时长 (min)",
+          "min_on_min": "X-07 供暖需求最短开启 (min)",
+          "min_off_min": "X-08 供暖需求最短停止 (min)",
+          "flow_deadband": "X-09 出水设定死区 (°C)",
+          "advice_timeout_min": "X-10 建议超时 (min)",
+          "feedback_timeout_min": "X-11 设备回读超时 (min)",
+          "max_consecutive_failures": "X-12 连续失败暂停写入次数 (次)",
+          "limit_low_minutes": "X-13 确认处于出水下限时长 (min)",
+          "limit_overshoot_c": "X-14 下限过冲告警：高于目标 (°C)",
+          "limit_overshoot_minutes": "X-15 过热持续时长 (min)",
+          "limit_high_minutes": "X-16 上限未达标告警：处于上限时长 (min)",
+          "degree_day_base": "X-17 度日基准温度 (°C)",
+          "cooling_k_default": "X-18 掉温系数回退值 (1/h)",
+          "heatup_ref_delta": "X-19 回温速度参考室内外温差 (°C)",
+          "bright_lux": "X-24 明亮（可能日照）照度阈值 (lx)",
+          "bright_min_minutes": "X-25 明亮持续时长 (min)",
+          "weather_min_c": "X-28 室外温度合理下限 (°C)",
+          "weather_max_c": "X-29 室外温度合理上限 (°C)",
+          "short_cycle_minutes": "X-30 短周期判定时长（0 为未定义，Q-16） (min)"
+        },
+        "data_description": {
+          "target_shift_coef": "目标室温每比 20°C 高 1°C，出水额外升高的度数，使改目标后出水立即响应。",
+          "window_drop_c": "任一控制用传感器 10 分钟内下降（或回升）超过该值，判为开窗（或关窗回升），暂停积分修正。",
+          "window_freeze_min": "判定开窗或关窗回升后暂停积分修正的时长。",
+          "demand_stop_offset": "离家或睡眠时段，室温高于目标该值以上时停止供暖需求；回到目标以下再恢复。",
+          "preheat_lookahead_h": "预热时向后查看时间表的时长；需要更早开始预热时调大。",
+          "input_stale_min": "室温、室外温度等必要输入超过这么久没有更新，暂停常规调节并告警；过期的设定回读不计入过热停供证据。",
+          "min_on_min": "供暖需求开启后至少保持的时长，避免频繁开停（不影响锅炉自身燃烧器）。",
+          "min_off_min": "供暖需求关闭后至少保持的时长。",
+          "flow_deadband": "建议出水与锅炉当前设定相差小于该值时不下发，减少写操作。",
+          "advice_timeout_min": "控制建议生成后超过该时长仍未执行则作废，不再下发。",
+          "feedback_timeout_min": "下发后等待锅炉回读确认的最长时间，超时视为失败并告警。",
+          "max_consecutive_failures": "连续下发失败达到该次数后暂停自动写入；排除故障后，在集成页面点「解除写入故障暂停」。",
+          "limit_low_minutes": "下限过冲告警及舒适过热停供判断所需的已确认下限持续时间。",
+          "limit_overshoot_c": "仅用于下限过冲告警；舒适过热停供温差固定为目标 + 0.5°C。",
+          "limit_overshoot_minutes": "下限过冲告警及舒适过热停供判断所需的室温偏高持续时间。",
+          "limit_high_minutes": "出水已在上限持续这么久，到点仍未达标时，提示供热能力不足。",
+          "degree_day_base": "计算度日数的基准温度：日均室外温度低于它的部分计入度日，用于能耗比较。",
+          "cooling_k_default": "尚未从历史估计出掉温系数时使用的回退值，用于区分正常散热与开窗。",
+          "heatup_ref_delta": "P-10 回温速度对应的室内外温差；实际温差更大时回温估计更慢。",
+          "bright_lux": "照度达到该值视为明亮（可能有日照），仅用于每日分析标记。",
+          "bright_min_minutes": "明亮需持续这么久才标记为「可能日照」。",
+          "weather_min_c": "室外温度低于该值视为输入无效：暂停常规调节并告警（必要时按 FR-09 回退）。",
+          "weather_max_c": "室外温度高于该值视为输入无效：暂停常规调节并告警（必要时按 FR-09 回退）。",
+          "short_cycle_minutes": "单次燃烧短于该时长计为短周期；0 表示暂不统计（需先核实燃烧状态含义）。"
+        }
+      },
+      "entities": {
+        "title": "实体",
+        "data": {
+          "climate_entity": "锅炉采暖 climate（必填）",
+          "setpoint_normal_entity": "普通模式出水设定回读（必填）",
+          "outdoor_entity": "室外温度（必填）",
+          "workday_entity": "工作日（可选，推荐）",
+          "weather_entity": "天气预报（可选，推荐）",
+          "setpoint_eco_entity": "节能模式出水设定回读（可选）",
+          "burner_entity": "锅炉燃烧状态（可选）",
+          "gas_entity": "燃气表累计读数（可选）",
+          "window_entity": "门窗状态（可选）",
+          "illuminance_entity": "南阳台照度（可选）",
+          "return_pipe_entity": "回水管壁温度（可选，仅记录）"
+        },
+        "data_description": {
+          "climate_entity": "林内锅炉的采暖实体。集成只会对它调用「开关采暖」和「设定出水温度」两种操作，不碰生活热水和其他设备。",
+          "setpoint_normal_entity": "锅炉上报的普通模式出水设定值（°C）。每次下发后以它确认锅炉是否真的执行，不依赖 climate 可能的乐观更新；没有它就无法确认写入。",
+          "outdoor_entity": "室外温度（°C），气候补偿曲线的主要输入：越冷出水越高。数据不可用或过期时暂停常规调节。",
+          "workday_entity": "判断工作日白天是否进入「离家」时段（降到离家目标室温以节能）。推荐选「中国工作日」集成的「今天是工作日」，支持法定节假日和调休补班。留空：永不进入离家时段，白天始终按舒适目标运行。",
+          "weather_entity": "带逐小时预报的天气实体。取当前室外温度与未来 2 小时逐小时预报的平均值计算出水，降温和回暖都能提前反映。留空：只用当前室外温度。",
+          "setpoint_eco_entity": "锅炉处于「节能」预设时的出水设定回读（°C）。留空：锅炉处于节能预设时无法确认写入结果。若始终使用普通模式可留空。",
+          "burner_entity": "锅炉燃烧状态。显示故障时停止下发；在选项「出水上下限与燃烧状态」中确认其含义后，每日分析才会统计燃烧时长和短周期。留空：不影响控制，但无法识别锅炉故障。",
+          "gas_entity": "燃气表累计读数（m³，含生活热水用气）。用于每日分析和报告的能耗与度日统计。留空：不影响控制，只是没有能耗数据。",
+          "window_entity": "门窗传感器（打开为「开」）。打开时暂停积分修正 30 分钟，避免把通风降温当成供热不足。留空：改为根据各室温传感器 10 分钟内的快速降温或回升推测开窗。",
+          "illuminance_entity": "照度传感器（lx）。白天持续明亮时标记「可能日照」，仅供每日分析剔除日照干扰，不影响实时控制。留空即可。",
+          "return_pipe_entity": "贴在回水管上的温度计（°C）。只记录到报告中供观察，不参与任何控制或分析。留空即可。"
+        },
+        "description": "带「必填」的 3 项缺一不能控制；其余为可选，留空只会少一项功能，具体见各项下方说明。"
+      },
+      "notify": {
+        "title": "通知",
+        "description": "告警始终生成持久通知；可另选一个 notify 服务同步推送。",
+        "data": {
+          "notify_service": "通知服务"
+        },
+        "data_description": {
+          "notify_service": "告警始终生成 HA 持久通知；这里可另选一个手机等 notify 服务同步推送。留空则只有持久通知。"
+        }
+      },
+      "sensors": {
+        "title": "室温传感器",
+        "description": "{sensors}",
+        "menu_options": {
+          "sensor_add": "添加传感器",
+          "sensor_pick": "修改传感器",
+          "sensor_remove": "移除传感器"
+        }
+      },
+      "sensor_add": {
+        "title": "添加传感器",
+        "description": "参与控制的传感器请尽量安装在远离燃气灶、电视、取暖器及阳光直射等热源的位置；集成不识别局部热源。受热源影响明显的位置（如阳台、厨房）请选择「仅监测」。",
+        "data": {
+          "entity_id": "温度传感器",
+          "name": "名称",
+          "weight": "权重",
+          "role": "用途"
+        },
+        "data_description": {
+          "entity_id": "温度传感器实体（°C）。",
+          "name": "在通知和报告中显示的名称。",
+          "weight": "加权平均的权重，不要求合计为 1，按有效传感器自动归一化；0 表示不参与。",
+          "role": "「控制」参与加权室温和开窗判断；「仅监测」只记录到报告，适合阳台、厨房等受热源影响的位置。"
+        }
+      },
+      "sensor_pick": {
+        "title": "修改传感器",
+        "data": {
+          "sensor": "传感器"
+        }
+      },
+      "sensor_edit": {
+        "title": "修改传感器",
+        "description": "{entity_id}\n\n参与控制的传感器请尽量安装在远离燃气灶、电视、取暖器及阳光直射等热源的位置；集成不识别局部热源。受热源影响明显的位置（如阳台、厨房）请选择「仅监测」。",
+        "data": {
+          "entity_id": "温度传感器",
+          "name": "名称",
+          "weight": "权重",
+          "role": "用途"
+        },
+        "data_description": {
+          "name": "在通知和报告中显示的名称。",
+          "weight": "加权平均的权重，不要求合计为 1，按有效传感器自动归一化；0 表示不参与。",
+          "role": "「控制」参与加权室温和开窗判断；「仅监测」只记录到报告，适合阳台、厨房等受热源影响的位置。"
+        }
+      },
+      "sensor_remove": {
+        "title": "移除传感器",
+        "data": {
+          "sensor": "传感器"
+        }
+      }
+    },
+    "error": {
+      "required": "必填",
+      "wrong_domain": "该项不允许此类实体",
+      "entity_not_found": "实体不存在",
+      "wrong_unit": "单位必须是 °C",
+      "no_control_sensor": "至少需要一个权重大于 0 的控制用室温传感器",
+      "invalid_params": "参数无效：{details}",
+      "climate_locked": "不能更改受控 climate，请新建一个配置条目",
+      "service_not_found": "通知服务不存在",
+      "duplicate": "该传感器已添加"
+    }
+  },
+  "entity": {
+    "sensor": {
+      "status": {
+        "name": "运行状态",
+        "state": {
+          "season_off": "采暖季关闭",
+          "recovering": "恢复中",
+          "manual": "自动控制已暂停",
+          "waiting_config": "等待配置 / 校准",
+          "observing": "观察中",
+          "running": "运行中",
+          "paused_fault": "故障暂停"
+        }
+      },
+      "heartbeat": {
+        "name": "心跳"
+      },
+      "room_temperature": {
+        "name": "控制室温"
+      },
+      "target": {
+        "name": "目标室温"
+      },
+      "scheduled_target": {
+        "name": "计划目标室温"
+      },
+      "mode": {
+        "name": "当前时段"
+      },
+      "advised_flow": {
+        "name": "建议出水温度"
+      },
+      "integral": {
+        "name": "积分修正"
+      },
+      "outdoor_effective": {
+        "name": "有效室外温度"
+      },
+      "last_execution": {
+        "name": "最后执行结果"
+      },
+      "param_version": {
+        "name": "参数版本"
+      },
+      "takeover": {
+        "name": "接管状态"
+      },
+      "writes_24h": {
+        "name": "24 小时写入次数"
+      },
+      "report": {
+        "name": "报告"
+      },
+      "report_error": {
+        "name": "报告失败原因"
+      },
+      "last_analysis": {
+        "name": "最近分析"
+      }
+    },
+    "binary_sensor": {
+      "heat_demand": {
+        "name": "供暖需求"
+      },
+      "window_frozen": {
+        "name": "开窗冻结"
+      },
+      "sunlight": {
+        "name": "可能日照"
+      },
+      "inputs_problem": {
+        "name": "输入异常"
+      },
+      "writes_paused": {
+        "name": "写入已暂停"
+      }
+    },
+    "button": {
+      "generate_report": {
+        "name": "生成报告"
+      },
+      "run_analysis": {
+        "name": "运行每日分析"
+      },
+      "run_calibration": {
+        "name": "运行校准"
+      },
+      "resume_writes": {
+        "name": "解除写入故障暂停"
+      }
+    },
+    "datetime": {
+      "report_start": {
+        "name": "报告开始时间"
+      },
+      "report_end": {
+        "name": "报告结束时间"
+      },
+      "calibration_start": {
+        "name": "校准开始时间"
+      },
+      "calibration_end": {
+        "name": "校准结束时间"
+      }
+    },
+    "switch": {
+      "season": {
+        "name": "采暖季总控"
+      },
+      "manual": {
+        "name": "暂停自动控制"
+      },
+      "home_today": {
+        "name": "今天在家"
+      },
+      "away_today": {
+        "name": "今天离家"
+      },
+      "auto_tune": {
+        "name": "每日分析与自动调参"
+      }
+    },
+    "number": {
+      "comfort_temp": {
+        "name": "舒适目标室温"
+      },
+      "sleep_temp": {
+        "name": "睡眠目标室温"
+      },
+      "away_temp": {
+        "name": "离家目标室温"
+      }
+    },
+    "time": {
+      "sleep_start": {
+        "name": "睡眠开始"
+      },
+      "sleep_end": {
+        "name": "睡眠结束"
+      },
+      "away_start": {
+        "name": "工作日离家开始"
+      },
+      "away_end": {
+        "name": "工作日离家结束"
+      }
+    }
+  },
+  "services": {
+    "generate_report": {
+      "name": "生成报告",
+      "description": "生成供 AI 分析的 Markdown 数据报告（最多 31 天）。",
+      "fields": {
+        "entry_id": {
+          "name": "配置条目",
+          "description": "可选；默认第一个 / 全部实例。"
+        },
+        "start": {
+          "name": "开始",
+          "description": "报告开始时间"
+        },
+        "end": {
+          "name": "结束",
+          "description": "报告结束时间"
+        }
+      }
+    },
+    "run_daily_analysis": {
+      "name": "运行每日分析",
+      "description": "分析最近 3 个完整日；仅在已授权且「每日分析与自动调参」开关打开时自动调参。",
+      "fields": {
+        "entry_id": {
+          "name": "配置条目",
+          "description": "可选；默认第一个 / 全部实例。"
+        }
+      }
+    },
+    "run_calibration": {
+      "name": "运行校准",
+      "description": "基于配置的手动采暖时段运行基线校准。",
+      "fields": {
+        "entry_id": {
+          "name": "配置条目",
+          "description": "可选；默认第一个 / 全部实例。"
+        }
+      }
+    },
+    "resume_writes": {
+      "name": "解除写入故障暂停",
+      "description": "排除故障后解除连续写入失败导致的暂停，清除失败计数；不会直接操作锅炉。",
+      "fields": {
+        "entry_id": {
+          "name": "配置条目",
+          "description": "可选；默认第一个 / 全部实例。"
+        }
+      }
+    }
+  },
+  "selector": {
+    "sensor_role": {
+      "options": {
+        "control": "控制",
+        "monitor": "仅监测"
+      }
+    }
+  }
+}
