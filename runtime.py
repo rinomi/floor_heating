@@ -29,16 +29,20 @@ from homeassistant.util import dt as dt_util
 
 from . import history
 from .const import (
+    BURNER_BURNING_STATES,
     BURNER_FAULT_STATES,
     CONF_AWAY_END,
     CONF_AWAY_START,
+    CONF_BASE_PRESET,
     CONF_BURNER,
     CONF_CALIBRATION_END,
     CONF_CALIBRATION_START,
     CONF_CLIMATE,
+    CONF_ECO_STAGE,
     CONF_ILLUMINANCE,
     CONF_NOTIFY,
     CONF_OUTDOOR,
+    CONF_OUTDOOR_STOP,
     CONF_PARAMS,
     CONF_PARAMS_MIGRATION,
     CONF_ROOM_SENSORS,
@@ -59,6 +63,7 @@ from .const import (
     EVENT_SKIP,
     EVENT_SWITCH,
     NAME,
+    PRESET_LABELS,
     RINNAI_PRESETS,
     SCHEDULE_DEFAULTS,
     SIGNAL_UPDATE,
@@ -77,6 +82,7 @@ from .const import (
     SWITCH_LEGACY,
     SWITCH_MANUAL,
     SWITCH_SEASON,
+    STOP_MODE_DEFAULTS,
     WORKDAY_INTEGRATIONS,
 )
 from .core.control import CYCLE_MINUTES, ControlState, CycleInputs, fallback_advice, run_cycle
@@ -114,7 +120,7 @@ from .storage import FloorHeatingStore
 
 _LOGGER = logging.getLogger(__name__)
 
-ALLOWED_SERVICES = ("set_hvac_mode", "set_temperature")
+ALLOWED_SERVICES = ("set_hvac_mode", "set_temperature", "set_preset_mode")
 STARTUP_GRACE = timedelta(minutes=15)
 FORECAST_CACHE = timedelta(minutes=30)
 WORKDAY_CACHE = timedelta(hours=6)
@@ -178,6 +184,10 @@ class FloorHeatingRuntime:
     @property
     def params(self) -> dict[str, float]:
         return coerce_params(self.cfg.get(CONF_PARAMS))
+
+    def stop_option(self, key: str) -> Any:
+        """D-27 停供方式选项；旧配置缺省时按默认开启。"""
+        return self.cfg.get(key, STOP_MODE_DEFAULTS[key])
 
     @property
     def schedule(self) -> ScheduleConfig:
@@ -294,6 +304,10 @@ class FloorHeatingRuntime:
         self._entity_unsubs.append(
             async_track_state_change_event(self.hass, boiler, self._boiler_changed)
         )
+        if burner := self.entity(CONF_BURNER):
+            self._entity_unsubs.append(
+                async_track_state_change_event(self.hass, [burner], self._burner_changed)
+            )
         if lux := self.entity(CONF_ILLUMINANCE):
             self._entity_unsubs.append(
                 async_track_state_change_event(self.hass, [lux], self._illuminance_changed)
@@ -310,6 +324,18 @@ class FloorHeatingRuntime:
     def _boiler_changed(self, _event: Event[EventStateChangedData]) -> None:
         if self.gate.pending and not self._unloading:
             self._check_pending(dt_util.now())
+
+    @callback
+    def _burner_changed(self, event: Event[EventStateChangedData]) -> None:
+        """燃烧保护推迟停供期间，本段燃烧结束即重新评估，不等下一个周期。"""
+        new = event.data["new_state"]
+        if (
+            self.gate.burn_defer_since is not None
+            and not self.gate.pending
+            and new is not None
+            and new.state not in BURNER_BURNING_STATES
+        ):
+            self._spawn(self.async_run_cycle(), "cycle")
 
     @callback
     def _midnight(self, _now: datetime) -> None:
@@ -698,6 +724,9 @@ class FloorHeatingRuntime:
         readback = {Preset.NORMAL: normal, Preset.ENERGY_SAVING: eco}.get(preset) if preset else None
         burner = self._state(CONF_BURNER)
         fault = burner is not None and burner.state in BURNER_FAULT_STATES
+        burning = None
+        if burner is not None and burner.state not in ("unavailable", "unknown"):
+            burning = burner.state in BURNER_BURNING_STATES
         return BoilerSnapshot(
             available=True,
             hvac_mode=hvac,
@@ -707,6 +736,9 @@ class FloorHeatingRuntime:
             normal_setpoint_readback=to_float(normal.state) if normal else None,
             fault=fault,
             mode_changed_at=st.last_changed,
+            eco_setpoint_readback=to_float(eco.state) if eco else None,
+            burner_burning=burning,
+            burner_since=burner.last_changed if burning else None,
         )
 
     def _readback_entity(self, preset: Preset | None) -> str | None:
@@ -916,6 +948,9 @@ class FloorHeatingRuntime:
             self._maybe_calibrate(now)
 
         boiler = self.boiler_snapshot()
+        heating = None if boiler.hvac_mode not in ("heat", "off") else not boiler.stopped
+        base_preset = self.stop_option(CONF_BASE_PRESET)
+        eco_enabled = bool(self.stop_option(CONF_ECO_STAGE)) and flow_in_limits(boiler.eco_setpoint_readback, params)
         confirmed_setpoint = None
         if (
             boiler.available
@@ -964,11 +999,14 @@ class FloorHeatingRuntime:
                     rise_10min=room_eval.rise_10min,
                     drop_sensor=room_eval.drop_sensor,
                     rise_sensor=room_eval.rise_sensor,
-                    confirmed_min_flow=boiler.hvac_mode == "heat" and confirmed_setpoint == params["flow_min"],
-                    boiler_heating=boiler.hvac_mode == "heat" if boiler.hvac_mode in ("heat", "off") else None,
+                    confirmed_min_flow=heating is True and confirmed_setpoint == params["flow_min"],
+                    boiler_heating=heating,
                     stop_feedback_pending=bool(
                         self.gate.pending and self.gate.pending.get("kind") == ActionKind.HVAC_OFF
                     ),
+                    eco_stage_enabled=eco_enabled,
+                    base_preset=base_preset,
+                    boiler_preset=str(boiler.preset) if boiler.preset else None,
                 ),
                 self.control, params, self.schedule, self.param_version,
             )
@@ -982,7 +1020,7 @@ class FloorHeatingRuntime:
                          logbook_entry=False)
             changes = self.limit_monitor.update(
                 now, cycle.target.target, room_eval.room_temp,
-                confirmed_setpoint, boiler.hvac_mode == "heat" if boiler.hvac_mode else None,
+                confirmed_setpoint, heating,
                 params, cycle.state.arrival_at,
             )
             for ch in changes:
@@ -1020,6 +1058,7 @@ class FloorHeatingRuntime:
     def _invalidate_observations(self) -> None:
         self.control.confirmed_min_since = None
         self.control.comfort_over_since = None
+        self.control.eco_confirmed_since = None
         self.limit_monitor.invalidate()
 
     def _raise(self, raised: set[str], key: str, message: str, *, notify: bool = True) -> None:
@@ -1079,6 +1118,7 @@ class FloorHeatingRuntime:
             authorization_note=auth_note,
             inputs_ok=inputs_reason is None,
             inputs_reason=inputs_reason,
+            outdoor_stop=bool(self.stop_option(CONF_OUTDOOR_STOP)),
         )
         decision = evaluate(advice, ctx, boiler, self.params, self.gate, now)
         self.view["last_reason"] = decision.reason
@@ -1125,6 +1165,8 @@ class FloorHeatingRuntime:
 
         if action.kind is ActionKind.SET_FLOW:
             service, data = "set_temperature", {"entity_id": climate, "temperature": int(action.value)}
+        elif action.preset is not None:
+            service, data = "set_preset_mode", {"entity_id": climate, "preset_mode": PRESET_LABELS[str(action.preset)]}
         else:
             mode = "heat" if action.kind is ActionKind.HVAC_ON else "off"
             service, data = "set_hvac_mode", {"entity_id": climate, "hvac_mode": mode}
@@ -1154,6 +1196,8 @@ class FloorHeatingRuntime:
             "advice_id": advice.advice_id,
             "kind": str(action.kind),
             "value": action.value,
+            "preset": str(action.preset) if action.preset else None,
+            "old_preset": str(before.preset) if before.preset else None,
             "started_at": now.isoformat(),
             "old_flow": before.setpoint_readback,
             "old_mode": before.hvac_mode,
@@ -1182,7 +1226,8 @@ class FloorHeatingRuntime:
         pending = self.gate.pending
         if not pending:
             return
-        action = WriteAction(ActionKind(pending["kind"]), pending.get("value"))
+        action = WriteAction(ActionKind(pending["kind"]), pending.get("value"),
+                             Preset(pending["preset"]) if pending.get("preset") else None)
         started = dt_util.parse_datetime(pending["started_at"])
         boiler = self.boiler_snapshot()
         status = check_feedback(action, started, boiler, now,
@@ -1217,6 +1262,9 @@ class FloorHeatingRuntime:
                     persistent_notification.async_dismiss(self.hass, self._notification_id(key))
             if action.kind is ActionKind.SET_FLOW:
                 change = f"出水 {self._num(pending.get('old_flow'))}→{action.value}°C"
+            elif action.preset is not None:
+                old = pending.get("old_preset") or pending.get("old_mode")
+                change = f"预设 {old}→{boiler.preset}（{action.describe()}）"
             else:
                 change = f"采暖 {pending.get('old_mode')}→{boiler.hvac_mode}"
             prefix = "异常回退，" if pending.get("advice_kind") == "fallback" else ""

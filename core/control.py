@@ -169,6 +169,9 @@ class ControlState:
     demand_stop_reason: DemandStopReason | None = None
     confirmed_min_since: datetime | None = None
     comfort_over_since: datetime | None = None
+    eco_stage: bool = False
+    """舒适过热时已切到节能模式、尚未停供（D-27）。"""
+    eco_confirmed_since: datetime | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -182,6 +185,7 @@ class ControlState:
             "arrival_at": self.arrival_at.isoformat() if self.arrival_at else None,
             "arrival_for": str(self.arrival_for) if self.arrival_for else None,
             "demand_stop_reason": str(self.demand_stop_reason) if self.demand_stop_reason else None,
+            "eco_stage": self.eco_stage,
         }
 
     @classmethod
@@ -202,6 +206,7 @@ class ControlState:
             arrival_at=ts(data.get("arrival_at")),
             arrival_for=Mode(data["arrival_for"]) if data.get("arrival_for") else None,
             demand_stop_reason=DemandStopReason(data["demand_stop_reason"]) if data.get("demand_stop_reason") else None,
+            eco_stage=bool(data.get("eco_stage", False)),
         )
 
 
@@ -225,6 +230,9 @@ class CycleInputs:
     confirmed_min_flow: bool = False
     boiler_heating: bool | None = None
     stop_feedback_pending: bool = False
+    eco_stage_enabled: bool = False
+    base_preset: str = "normal"
+    boiler_preset: str | None = None
 
 
 @dataclass
@@ -303,9 +311,39 @@ def run_cycle(
     )
     if recheck_overheat:
         previous_demand, previous_reason = True, None
+
+    # D-27 节能档：普通基础预设下，舒适过热先切节能模式，节能模式下仍过热满 X-15 才停供
+    eco_allowed = inputs.eco_stage_enabled and inputs.base_preset == "normal"
+    eco_stage = (
+        eco_allowed
+        and state.eco_stage
+        and effective_mode is Mode.COMFORT
+        and previous_demand is not False
+        and inputs.room > target.target - params["comfort_tolerance"]
+    )
+    eco_since = None if evidence_gap or not eco_stage else state.eco_confirmed_since
+    if (
+        eco_stage
+        and inputs.boiler_preset == "energy_saving"
+        and inputs.confirmed_min_flow
+        and not inputs.room_mask_changed
+    ):
+        eco_since = eco_since or now
+    else:
+        eco_since = None
+    if eco_stage:
+        stop_ready = (
+            eco_since is not None
+            and over_since is not None
+            and now - max(eco_since, over_since) >= timedelta(minutes=params["limit_overshoot_minutes"])
+        )
+    elif eco_allowed and stop_ready and previous_demand is not False:
+        eco_stage, stop_ready = True, False
     demand, stop_reason = next_heat_demand(
         previous_demand, previous_reason, effective_mode, inputs.room, target.target, params, stop_ready,
     )
+    if not demand:
+        eco_stage, eco_since = False, None
     curve = curve_flow(params, t_eff, target.target)
 
     cycle_h = CYCLE_MINUTES / 60
@@ -330,7 +368,9 @@ def run_cycle(
         note = f"累加 {inc:+.3f}°C"
     integral = clamp_integral(integral, params)
 
-    flow = int(params["flow_min"]) if comfort_overheat else quantize_flow(curve + integral, params)
+    flow = (
+        int(params["flow_min"]) if comfort_overheat or eco_stage else quantize_flow(curve + integral, params)
+    )
 
     arrival_at, arrival_for = target.preheat_at, target.preheat_for
     if (
@@ -365,7 +405,10 @@ def run_cycle(
         demand_stop_reason=stop_reason,
         confirmed_min_since=min_since,
         comfort_over_since=over_since,
+        eco_stage=eco_stage,
+        eco_confirmed_since=eco_since,
     )
+    preset = "energy_saving" if eco_stage else inputs.base_preset
     advice = Advice(
         advice_id=uuid.uuid4().hex,
         kind=AdviceKind.NORMAL,
@@ -373,6 +416,7 @@ def run_cycle(
         heat_demand=demand,
         flow_setpoint_c=flow,
         param_version=param_version,
+        preset=preset,
         reason={
             "mode": target.mode_label,
             "target": round(target.target, 2),
@@ -386,6 +430,9 @@ def run_cycle(
             "demand_stop_reason": str(stop_reason) if stop_reason else None,
             "confirmed_min_since": min_since.isoformat() if min_since else None,
             "comfort_over_since": over_since.isoformat() if over_since else None,
+            "eco_stage": eco_stage,
+            "eco_confirmed_since": eco_since.isoformat() if eco_since else None,
+            "preset": preset,
             "preheat_at": target.preheat_at.isoformat() if target.preheat_at else None,
             "arrival_at": arrival_at.isoformat() if arrival_at else None,
         },

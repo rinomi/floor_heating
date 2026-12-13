@@ -85,8 +85,12 @@ SCHEDULE_DEFAULTS: Final = {
 CONF_PARAMS: Final = "params"
 CONF_PARAMS_MIGRATION: Final = "params_migration_v2"
 
-# 燃烧状态语义核实（Q-16 / FR-14）；Q-01 / Q-02 / Q-21 已由用户核实（2026-12-03），不再设勾选项
-CONF_BURNER_VERIFIED: Final = "burner_semantics_verified"
+# 停供方式与预设（D-27）
+CONF_ECO_STAGE: Final = "eco_stage_enabled"
+CONF_OUTDOOR_STOP: Final = "outdoor_stop_enabled"
+CONF_BASE_PRESET: Final = "base_preset"
+BASE_PRESETS: Final = ("normal", "energy_saving")
+STOP_MODE_DEFAULTS: Final = {CONF_ECO_STAGE: True, CONF_OUTDOOR_STOP: True, CONF_BASE_PRESET: "normal"}
 
 CONF_CALIBRATION_START: Final = "calibration_start"
 CONF_CALIBRATION_END: Final = "calibration_end"
@@ -98,7 +102,10 @@ RINNAI_PRESETS: Final = {
     "Heating Outdoor": "outdoor",
     "Fast Heating": "rapid",
 }
+PRESET_LABELS: Final = {v: k for k, v in RINNAI_PRESETS.items()}
 BURNER_FAULT_STATES: Final = ("Error", "错误", "33")
+# 采暖燃烧（「热水加热」为生活热水，不计入）
+BURNER_BURNING_STATES: Final = ("Burning", "燃烧中", "32")
 
 # 运行状态（供看门狗区分）
 STATUS_SEASON_OFF: Final = "season_off"

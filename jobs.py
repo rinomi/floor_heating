@@ -24,13 +24,16 @@ from .const import (
     CONF_BURNER,
     CONF_CLIMATE,
     CONF_GAS,
-    CONF_BURNER_VERIFIED,
+    CONF_ECO_STAGE,
+    CONF_BASE_PRESET,
     CONF_ILLUMINANCE,
+    CONF_OUTDOOR_STOP,
     CONF_OUTDOOR,
     CONF_RETURN_PIPE,
     CONF_SETPOINT_ECO,
     CONF_SETPOINT_NORMAL,
     CONF_WINDOW,
+    RINNAI_PRESETS,
     DOMAIN,
     ENTITY_KEYS,
     ENTITY_LABELS,
@@ -126,7 +129,7 @@ async def _calibrate(runtime: FloorHeatingRuntime) -> None:
             if end > now:
                 reasons.append("基线时段结束时间晚于当前时间")
             boiler = runtime.boiler_snapshot()
-            if boiler.hvac_mode != "heat":
+            if boiler.hvac_mode != "heat" or boiler.stopped:
                 reasons.append("锅炉当前未确认处于用户手动开启的采暖状态，不擅自开炉")
             ids = [c.entity_id for c in runtime.room_configs]
             ids += [e for e in (runtime.entity(CONF_OUTDOOR), runtime.entity(CONF_GAS),
@@ -236,10 +239,15 @@ async def _daily_analysis(runtime: FloorHeatingRuntime, now: datetime) -> dict[s
     history_start = start - timedelta(days=1)
     own = own_entity_ids(runtime)
     ids = [c.entity_id for c in runtime.room_configs]
-    ids += [e for e in (runtime.entity(CONF_OUTDOOR), runtime.entity(CONF_GAS), runtime.entity(CONF_CLIMATE),
+    climate = runtime.entity(CONF_CLIMATE)
+    ids += [e for e in (runtime.entity(CONF_OUTDOOR), runtime.entity(CONF_GAS),
                         runtime.entity(CONF_BURNER), runtime.entity(CONF_ILLUMINANCE)) if e]
     ids += [e for e in own.values() if e]
     states = await history.async_states(runtime.hass, ids, history_start, end)
+    if climate:
+        states.update(await history.async_states(runtime.hass, [climate], history_start, end, attributes=True))
+    presets = [(t, RINNAI_PRESETS.get(v) if v is not None else None)
+               for t, v in _series(states, climate, "preset_mode")]
     inputs = AnalysisInputs(
         start=history_start,
         end=end,
@@ -253,12 +261,12 @@ async def _daily_analysis(runtime: FloorHeatingRuntime, now: datetime) -> dict[s
         demand=_series(states, own["heat_demand"]),
         integral=_series(states, own["integral"]),
         freeze=_series(states, own["window_frozen"]),
-        hvac=_series(states, runtime.entity(CONF_CLIMATE)),
+        hvac=_series(states, climate),
+        preset=presets or None,
         burner=_series(states, runtime.entity(CONF_BURNER)) or None,
         illuminance=_series(states, runtime.entity(CONF_ILLUMINANCE)) or None,
         daylight=_daylight(runtime, history_start, end),
         excluded=_excluded(runtime, history_start, end),
-        burner_semantics_verified=bool(runtime.cfg.get(CONF_BURNER_VERIFIED)),
     )
     summaries = await runtime.hass.async_add_executor_job(summarize, inputs, params)
     summaries = [s for s in summaries if s.day >= start.date().isoformat()]
@@ -343,7 +351,7 @@ REPORT_SERIES: tuple[tuple[str, str, str, str | None], ...] = (
     (CONF_CLIMATE, "", "锅炉采暖模式（原始状态变化）", None),
     (CONF_SETPOINT_NORMAL, "°C", "设定值回读（普通模式）", None),
     (CONF_SETPOINT_ECO, "°C", "设定值回读（节能模式）", None),
-    (CONF_BURNER, "", "锅炉燃烧状态（含义未全部核实）", None),
+    (CONF_BURNER, "", "锅炉燃烧状态（「燃烧中」计为采暖燃烧）", None),
     (CONF_RETURN_PIPE, "°C", "回水管壁温度（不代表水温）", None),
     (CONF_ILLUMINANCE, "lx", "照度（1000 lx 封顶，仅明暗标记）", None),
     (CONF_GAS, "m³", "累计值（含生活用气）", None),
@@ -518,13 +526,15 @@ async def _build_report(runtime: FloorHeatingRuntime, now: datetime, start: date
         entities={ENTITY_LABELS[k]: runtime.entity(k) for k in ENTITY_KEYS},
         safety={
             "出水安全范围、水力条件、下发与回读能力（Q-01 / Q-02 / Q-21，2026-12-03 用户核实）": True,
-            "燃烧状态语义（Q-16 / FR-14）": bool(cfg.get(CONF_BURNER_VERIFIED)),
         },
         status={
             "运行状态": runtime.status,
             "自动控制授权": "是" if authorized else f"否（{auth_note}）",
             "滚动 24 小时写操作次数": len(runtime.gate.write_log),
             "写入暂停": "是" if runtime.gate.writes_paused else "否",
+            "停供方式": "切户外模式" if runtime.stop_option(CONF_OUTDOOR_STOP) else "关闭采暖",
+            "舒适过热节能阶段": "启用" if runtime.stop_option(CONF_ECO_STAGE) else "关闭",
+            "基础预设": "节能" if runtime.stop_option(CONF_BASE_PRESET) == "energy_saving" else "普通",
             "当前积分": round(runtime.control.integral, 3),
             "掉温系数 k": runtime.store.data.get("cooling_k") or f"未估计（使用 X-18 回退值 {runtime.params['cooling_k_default']}）",
         },

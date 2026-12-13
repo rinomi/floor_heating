@@ -24,7 +24,7 @@
           "workday_entity": "Decides whether daytime on workdays uses the lower Away target. Recommended: 'Today is a workday' from the China Workday integration (handles statutory holidays and adjusted working days). Empty: Away is never used.",
           "weather_entity": "Weather entity with hourly forecast. The average of the current outdoor temperature and the next 2 hours of forecast is used, so the system reacts ahead of both cold spells and warming. Empty: current outdoor temperature only.",
           "setpoint_eco_entity": "Flow setpoint readback while the boiler is in the Eco preset (°C). Empty: writes cannot be confirmed in Eco preset. Can be left empty if you always use normal mode.",
-          "burner_entity": "Burner state. Writes stop when it reports a fault; burn time / short-cycle statistics are enabled once its meaning is verified under Limits & safety. Empty: control unaffected, but boiler faults are not detected.",
+          "burner_entity": "Burner state. Writes stop when it reports a fault; Burning feeds the daily ignition statistics and the pre-stop burn guard (X-31 / X-32). Empty: control unaffected, but boiler faults are not detected and the burn guard is off.",
           "gas_entity": "Cumulative gas meter reading (m³, includes hot water). Used for energy and degree-day statistics in analysis and reports. Empty: control unaffected.",
           "window_entity": "Window/door sensor (on = open). While open, integral correction is frozen for 30 minutes so ventilation is not mistaken for insufficient heating. Empty: openings are inferred from fast 10-minute drops/rises of each room sensor.",
           "illuminance_entity": "Illuminance sensor (lx). Sustained daytime brightness marks 'possible sunlight' for daily analysis only; does not affect real-time control.",
@@ -60,7 +60,7 @@
       "init": {
         "title": "Options",
         "menu_options": {
-          "limits": "Flow limits & burner state",
+          "limits": "Flow limits",
           "control": "Control parameters",
           "advanced": "Advanced thresholds (usually unchanged)",
           "sensors": "Room sensors",
@@ -69,23 +69,24 @@
         }
       },
       "limits": {
-        "title": "Flow limits & burner state",
+        "title": "Flow limits",
         "description": "Flow limits are hard safety bounds: no automatic write (including the 45 °C fallback) goes outside them; out-of-range advice is rejected. {details}",
         "data": {
           "flow_min": "P-08 Flow minimum (°C)",
-          "flow_max": "P-09 Flow maximum (°C)",
-          "burner_semantics_verified": "Burner state meaning verified"
+          "flow_max": "P-09 Flow maximum (°C)"
         },
         "data_description": {
           "flow_min": "Lowest flow temperature automatic control may set; at least 45 °C and no higher than the maximum. Above 45 °C disables the fallback.",
-          "flow_max": "Highest flow temperature automatic control may set, i.e. the floor-heating safety ceiling.",
-          "burner_semantics_verified": "Confirm that 'Burning' on the Rinnai burner-state entity means space-heating ignition and 'Heating Water' means domestic hot water. Only then does daily analysis count ignitions, burn time and short cycles; control is unaffected."
+          "flow_max": "Highest flow temperature automatic control may set, i.e. the floor-heating safety ceiling."
         }
       },
       "control": {
         "title": "Control parameters",
         "description": "Initial calibration may set P-04. After takeover, daily analysis may automatically adjust P-04 / P-05 / P-10 (one step per day, within a cumulative limit from the last manual or calibrated value); your manual change becomes the new baseline. Change other values with care, preferably based on the analysis or report. {details}",
         "data": {
+          "base_preset": "Everyday base preset",
+          "eco_stage_enabled": "Switch to Energy Saving before stopping on comfort overheat",
+          "outdoor_stop_enabled": "Stop heating via Outdoor preset",
           "curve_base": "P-04 Flow at 20 °C outdoor (°C)",
           "curve_slope": "P-05 Flow increase per 1 °C outdoor drop (°C/°C)",
           "ki": "P-06 Integral gain (°C/(°C·h))",
@@ -99,6 +100,9 @@
           "rinnai_max_writes_per_day": "P-16 Max Rinnai writes per rolling 24 h"
         },
         "data_description": {
+          "base_preset": "Preset the boiler keeps while heating normally; manual changes to another preset are reverted (except during the eco stage). Choose Energy Saving for an A/B comparison; daily analysis reports ignitions and burn time per preset.",
+          "eco_stage_enabled": "Only when the base preset is Normal: on comfort overheat at confirmed minimum flow, switch to Energy Saving first; stop only if overheat persists X-15 longer there. Return to the base preset at target − P-11. Off = stop directly (legacy).",
+          "outdoor_stop_enabled": "Stop by switching the Rinnai to its Outdoor (frost-protection) preset and resume by switching back to the base preset. Off = turn heating off (legacy). A boiler that is already off is left off.",
           "curve_base": "[calibration; auto-tuned, ±3°C cap] Base of the weather-compensation curve; shifts flow equally at all outdoor temperatures. Adjust with care.",
           "curve_slope": "[auto-tuned, ±0.3 cap, needs wide outdoor range] Curve slope; raise if it gets too cold as weather gets colder. Adjust with care.",
           "ki": "How fast the integral correction raises/lowers flow when room temperature stays off target.",
@@ -139,7 +143,9 @@
           "bright_min_minutes": "X-25 bright min minutes (min)",
           "weather_min_c": "X-28 weather min c (°C)",
           "weather_max_c": "X-29 weather max c (°C)",
-          "short_cycle_minutes": "X-30 short cycle minutes (min)"
+          "short_cycle_minutes": "X-30 short cycle minutes (min)",
+          "burn_guard_minutes": "X-31 Minimum burn before stopping (0 = off) (min)",
+          "burn_guard_max_delay": "X-32 Burn guard maximum stop delay (min)"
         },
         "data_description": {
           "target_shift_coef": "Extra flow per 1 °C of target above 20 °C, so target changes act immediately.",
@@ -165,7 +171,9 @@
           "bright_min_minutes": "Bright must last this long to be marked.",
           "weather_min_c": "Outdoor below this is treated as invalid input: regulation pauses and an alert is raised (FR-09 fallback may apply).",
           "weather_max_c": "Outdoor above this is treated as invalid input: regulation pauses and an alert is raised (FR-09 fallback may apply).",
-          "short_cycle_minutes": "Burn shorter than this counts as a short cycle; 0 = not counted."
+          "short_cycle_minutes": "Burn shorter than this counts as a short cycle; 0 = not counted.",
+          "burn_guard_minutes": "When heating should stop while the burner is firing for space heating and the current burn is shorter than this, the stop is postponed so the burn completes. Not applied to hot water, standby or unknown states. Needs the burner-state entity.",
+          "burn_guard_max_delay": "Maximum wait from the first postponement; the stop then proceeds. If the burn ends earlier the stop happens immediately."
         }
       },
       "entities": {
@@ -190,7 +198,7 @@
           "workday_entity": "Decides whether daytime on workdays uses the lower Away target. Recommended: 'Today is a workday' from the China Workday integration (handles statutory holidays and adjusted working days). Empty: Away is never used.",
           "weather_entity": "Weather entity with hourly forecast. The average of the current outdoor temperature and the next 2 hours of forecast is used, so the system reacts ahead of both cold spells and warming. Empty: current outdoor temperature only.",
           "setpoint_eco_entity": "Flow setpoint readback while the boiler is in the Eco preset (°C). Empty: writes cannot be confirmed in Eco preset. Can be left empty if you always use normal mode.",
-          "burner_entity": "Burner state. Writes stop when it reports a fault; burn time / short-cycle statistics are enabled once its meaning is verified under Limits & safety. Empty: control unaffected, but boiler faults are not detected.",
+          "burner_entity": "Burner state. Writes stop when it reports a fault; Burning feeds the daily ignition statistics and the pre-stop burn guard (X-31 / X-32). Empty: control unaffected, but boiler faults are not detected and the burn guard is off.",
           "gas_entity": "Cumulative gas meter reading (m³, includes hot water). Used for energy and degree-day statistics in analysis and reports. Empty: control unaffected.",
           "window_entity": "Window/door sensor (on = open). While open, integral correction is frozen for 30 minutes so ventilation is not mistaken for insufficient heating. Empty: openings are inferred from fast 10-minute drops/rises of each room sensor.",
           "illuminance_entity": "Illuminance sensor (lx). Sustained daytime brightness marks 'possible sunlight' for daily analysis only; does not affect real-time control.",
@@ -476,6 +484,12 @@
       "options": {
         "control": "Control",
         "monitor": "Monitor only"
+      }
+    },
+    "base_preset": {
+      "options": {
+        "normal": "Normal",
+        "energy_saving": "Energy Saving"
       }
     }
   }

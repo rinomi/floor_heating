@@ -14,13 +14,16 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import selector
 
 from .const import (
+    BASE_PRESETS,
+    CONF_BASE_PRESET,
     CONF_BURNER,
-    CONF_BURNER_VERIFIED,
     CONF_CLIMATE,
+    CONF_ECO_STAGE,
     CONF_GAS,
     CONF_ILLUMINANCE,
     CONF_NOTIFY,
     CONF_OUTDOOR,
+    CONF_OUTDOOR_STOP,
     CONF_PARAMS,
     CONF_RETURN_PIPE,
     CONF_ROOM_SENSORS,
@@ -32,6 +35,7 @@ from .const import (
     DOMAIN,
     NAME,
     SCHEDULE_DEFAULTS,
+    STOP_MODE_DEFAULTS,
     WORKDAY_INTEGRATIONS,
 )
 from .core.params import PARAM_SPECS, coerce_params, default_params, validate_params
@@ -71,7 +75,7 @@ ENTITY_FIELDS: tuple[tuple[str, list[str], bool], ...] = (
 )
 TEMPERATURE_KEYS = (CONF_SETPOINT_NORMAL, CONF_SETPOINT_ECO, CONF_OUTDOOR, CONF_RETURN_PIPE)
 
-SAFETY_KEYS = (CONF_BURNER_VERIFIED,)
+STOP_MODE_KEYS = (CONF_ECO_STAGE, CONF_OUTDOOR_STOP, CONF_BASE_PRESET)
 
 # 由集成页面的 number 实体修改（number.py），不出现在选项中
 ENTITY_PARAM_KEYS: tuple[str, ...] = ("comfort_temp", "sleep_temp", "away_temp")
@@ -213,7 +217,7 @@ class FloorHeatingConfigFlow(ConfigFlow, domain=DOMAIN):
                         CONF_ROOM_SENSORS: rooms,
                         CONF_PARAMS: default_params(),
                         **SCHEDULE_DEFAULTS,
-                        **{k: False for k in SAFETY_KEYS},
+                        **STOP_MODE_DEFAULTS,
                     },
                 )
         default = [eid for eid, _n, _w in DEFAULT_ROOMS if self.hass.states.get(eid)]
@@ -278,12 +282,18 @@ class FloorHeatingOptionsFlow(OptionsFlow):
         )
 
     async def async_step_limits(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
-        cfg = self._cfg
-        extra = {vol.Required(k, default=bool(cfg.get(k, False))): selector.BooleanSelector() for k in SAFETY_KEYS}
-        return self._param_step("limits", PARAM_GROUPS["limits"], user_input, extra, SAFETY_KEYS)
+        return self._param_step("limits", PARAM_GROUPS["limits"], user_input)
 
     async def async_step_control(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
-        return self._param_step("control", PARAM_GROUPS["control"], user_input)
+        cfg = {**STOP_MODE_DEFAULTS, **self._cfg}
+        extra = {
+            vol.Required(CONF_BASE_PRESET, default=cfg[CONF_BASE_PRESET]): selector.SelectSelector(
+                selector.SelectSelectorConfig(options=list(BASE_PRESETS), translation_key=CONF_BASE_PRESET)
+            ),
+            vol.Required(CONF_ECO_STAGE, default=bool(cfg[CONF_ECO_STAGE])): selector.BooleanSelector(),
+            vol.Required(CONF_OUTDOOR_STOP, default=bool(cfg[CONF_OUTDOOR_STOP])): selector.BooleanSelector(),
+        }
+        return self._param_step("control", PARAM_GROUPS["control"], user_input, extra, STOP_MODE_KEYS)
 
     async def async_step_advanced(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         return self._param_step("advanced", PARAM_GROUPS["advanced"], user_input)

@@ -58,7 +58,8 @@ class AnalysisInputs:
     illuminance: Series | None = None
     daylight: list[tuple[datetime, datetime]] = field(default_factory=list)
     excluded: list[tuple[datetime, datetime, str]] = field(default_factory=list)
-    burner_semantics_verified: bool = False
+    preset: Series | None = None
+    """锅炉预设（已归一为 normal / energy_saving / outdoor / rapid）。"""
     burner_burning_states: tuple[str, ...] = ("Burning", "燃烧中", "32")
 
 
@@ -91,6 +92,8 @@ class DailySummary:
     arrival_below_tolerance_minutes: int | None = None
     full_target_late_minutes: int | None = None
     arrival_criteria: dict[str, float] | None = None
+    preset_stats: dict[str, dict[str, float | None]] = field(default_factory=dict)
+    """按锅炉实际模式（off / normal / energy_saving / outdoor …）分组的时长与燃烧启停统计。"""
 
     def coverage_ok(self) -> bool:
         return bool(self.coverage) and min(self.coverage.values()) >= COVERAGE_MIN
@@ -228,7 +231,10 @@ def summarize(inputs: AnalysisInputs, params: dict[str, float]) -> list[DailySum
     demand = resample(inputs.demand, points, to_bool)
     integral = resample(inputs.integral, points)
     freeze = resample(inputs.freeze, points, to_bool)
-    hvac = resample(inputs.hvac, points, to_text)
+    hvac = _effective_mode(
+        resample(inputs.hvac, points, to_text),
+        resample(inputs.preset, points, to_text) if inputs.preset else None,
+    )
     burner = resample(inputs.burner, points, to_text) if inputs.burner else None
     sun = bright_intervals(inputs.illuminance, inputs.daylight, inputs.start, inputs.end, params)
     arrival_floor, arrival_full = _arrival_flags(points, room, sched, freeze, sun, inputs.excluded, params)
@@ -245,6 +251,24 @@ def summarize(inputs: AnalysisInputs, params: dict[str, float]) -> list[DailySum
                            arrival_floor, arrival_full)
         )
     return summaries
+
+
+def _effective_mode(hvac: list[str | None], preset: list[str | None] | None) -> list[str | None]:
+    """锅炉实际模式：off，或 heat 下的预设；无预设数据时为 heat。"""
+    out: list[str | None] = []
+    for i, h in enumerate(hvac):
+        if h == "heat":
+            out.append((preset[i] if preset else None) or "heat")
+        else:
+            out.append(h)
+    return out
+
+
+def _stopped(mode: str | None) -> bool | None:
+    """停供（关机或户外防冻）视为停止供暖需求。"""
+    if mode is None:
+        return None
+    return mode in ("off", "outdoor")
 
 
 def _summarize_day(day, idx, points, room, t_out, gas, sched, target, mode, demand,
@@ -356,7 +380,16 @@ def _summarize_day(day, idx, points, room, t_out, gas, sched, target, mode, dema
 
     burner_starts = burner_minutes = short_cycles = None
     burner_runs: list[float] = []
-    if burner is not None and inputs.burner_semantics_verified:
+    modes = [hvac[i] for i in idx]
+    per_mode: dict[str, dict[str, Any]] = {}
+    for k, m in enumerate(modes):
+        if m is None:
+            continue
+        st = per_mode.setdefault(m, {"minutes": 0.0, "outdoor": [], "starts": 0, "burn": 0.0, "runs": []})
+        st["minutes"] += step_min
+        if t_out[idx[k]] is not None:
+            st["outdoor"].append(t_out[idx[k]])
+    if burner is not None:
         states = [
             (b in inputs.burner_burning_states) if b is not None else None for b in (burner[i] for i in idx)
         ]
@@ -365,17 +398,26 @@ def _summarize_day(day, idx, points, room, t_out, gas, sched, target, mode, dema
         short = 0
         prev = None
         run = None
-        for s in states:
+        run_mode = None
+        for s, m in zip(states, modes):
+            st = per_mode.get(m) if m is not None else None
             if s is True and prev is False:
                 starts += 1
                 run = 0
+                run_mode = m
+                if st is not None:
+                    st["starts"] += 1
             if s is True:
                 minutes += step_min
+                if st is not None:
+                    st["burn"] += step_min
                 if run is not None:
                     run += 1
             if s is False and prev is True and run is not None:
                 duration = run * step_min
                 burner_runs.append(duration)
+                if run_mode in per_mode:
+                    per_mode[run_mode]["runs"].append(duration)
                 if params["short_cycle_minutes"] > 0 and duration < params["short_cycle_minutes"]:
                     short += 1
                 run = None
@@ -386,6 +428,21 @@ def _summarize_day(day, idx, points, room, t_out, gas, sched, target, mode, dema
             burner_starts = starts
             burner_minutes = minutes
             short_cycles = short if params["short_cycle_minutes"] > 0 else None
+    has_burner = burner_starts is not None
+    preset_stats = {
+        m: {
+            "minutes": st["minutes"],
+            "t_out_mean": round(mean(st["outdoor"]), 2) if st["outdoor"] else None,
+            "burner_starts": st["starts"] if has_burner else None,
+            "starts_per_hour": round(st["starts"] / (st["minutes"] / 60), 2)
+            if has_burner and st["minutes"] else None,
+            "burn_minutes": st["burn"] if has_burner else None,
+            "mean_run_minutes": round(mean(st["runs"]), 1) if has_burner and st["runs"] else None,
+            "mean_idle_minutes": round((st["minutes"] - st["burn"]) / st["starts"], 1)
+            if has_burner and st["starts"] else None,
+        }
+        for m, st in sorted(per_mode.items())
+    }
 
     floor_minutes = None if any(arrival_floor[i] is None for i in idx) else sum(
         int(step_min) for i in idx if arrival_floor[i]
@@ -412,7 +469,7 @@ def _summarize_day(day, idx, points, room, t_out, gas, sched, target, mode, dema
         sun_minutes=sum(int(step_min) for k, i in enumerate(idx) if excluded[k] == "可能日照得热"),
         excluded_minutes=dict(excluded_min),
         demand_switches=_transitions([demand[i] for i in idx]),
-        hvac_switches=_transitions([hvac[i] for i in idx]),
+        hvac_switches=_transitions([_stopped(m) for m in modes]),
         burner_starts=burner_starts,
         burner_minutes=burner_minutes,
         short_cycles=short_cycles,
@@ -421,6 +478,7 @@ def _summarize_day(day, idx, points, room, t_out, gas, sched, target, mode, dema
         arrival_below_tolerance_minutes=floor_minutes,
         full_target_late_minutes=full_minutes,
         arrival_criteria={"comfort_tolerance": tol, "arrival_grace": params["arrival_grace"]},
+        preset_stats=preset_stats,
     )
 
 

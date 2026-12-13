@@ -95,6 +95,9 @@ _SPECS: tuple[ParamSpec, ...] = (
     ParamSpec("weather_min_c", "X-28", "室外温度合理下限（超出即视为输入无效）", -30.0, "°C", -60.0, 0.0, 1.0),
     ParamSpec("weather_max_c", "X-29", "室外温度合理上限（超出即视为输入无效）", 45.0, "°C", 20.0, 60.0, 1.0),
     ParamSpec("short_cycle_minutes", "X-30", "短周期判定时长（0 为未定义，Q-16）", 0, "min", 0, 60, 1, integer=True),
+    ParamSpec("burn_guard_minutes", "X-31", "停供前本段燃烧至少时长（0 为不保护）", 30, "min", 0, 60, 1,
+              integer=True),
+    ParamSpec("burn_guard_max_delay", "X-32", "燃烧保护最多延迟停供", 10, "min", 0, 30, 1, integer=True),
 )
 
 PARAM_SPECS: dict[str, ParamSpec] = {spec.key: spec for spec in _SPECS}
