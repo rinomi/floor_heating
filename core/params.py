@@ -44,7 +44,7 @@ class ParamSpec:
 
 
 _SPECS: tuple[ParamSpec, ...] = (
-    ParamSpec("comfort_temp", "P-01", "舒适目标室温", 20.5, "°C", 20.0, 21.0, 0.1),
+    ParamSpec("comfort_temp", "P-01", "舒适目标室温", 20.5, "°C", 15.0, 30.0, 0.1),
     ParamSpec("sleep_temp", "P-02", "睡眠目标室温", 18.0, "°C", 15.0, 21.0, 0.1),
     ParamSpec("away_temp", "P-03", "离家目标室温", 17.0, "°C", 15.0, 21.0, 0.1),
     ParamSpec("curve_base", "P-04", "室外 20°C 时的出水温度", 28.0, "°C", 20.0, 45.0, 0.5, True, 1.0,
