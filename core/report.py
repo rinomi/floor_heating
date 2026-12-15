@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
 from .params import PARAM_SPECS
+from .series import Series, to_float
 
 ANALYSIS_PROMPT = (
     "请依据本报告分析地暖锅炉系统的运行表现。先说明数据覆盖、缺失和结论可信度，再评估舒适达标、"
@@ -41,8 +42,23 @@ LIMITATIONS = """\
 - 原始状态历史默认保留约 10 天，超出部分不可恢复。"""
 
 MAX_ROWS_PER_SERIES = 3000
+TEMPERATURE_REPORT_INTERVAL = timedelta(minutes=10)
 MODE_NAMES = {"off": "关闭", "heat": "采暖（预设未知）", "normal": "普通", "energy_saving": "节能",
               "outdoor": "户外", "rapid": "快速"}
+
+
+def sample_temperature_history(series: Series) -> Series:
+    """保留间隔至少 10 分钟的实测值，以及缺失和恢复状态。"""
+    result: Series = []
+    last_sample: datetime | None = None
+    for at, value in sorted(series, key=lambda sample: sample[0]):
+        if to_float(value) is None:
+            result.append((at, value))
+            last_sample = None
+        elif last_sample is None or at - last_sample >= TEMPERATURE_REPORT_INTERVAL:
+            result.append((at, value))
+            last_sample = at
+    return result
 
 
 @dataclass

@@ -54,7 +54,7 @@ from .core.analysis import AnalysisInputs, TuningDecision, decide_tuning, summar
 from .core.calibration import CalibrationInputs, calibrate
 from .core.params import param_label
 from .core.recovery import season_id
-from .core.report import ReportData, ReportSeries, render
+from .core.report import ReportData, ReportSeries, render, sample_temperature_history
 from .core.room import ROLE_CONTROL
 from .core.series import Series
 
@@ -435,12 +435,13 @@ async def _build_report(runtime: FloorHeatingRuntime, now: datetime, start: date
         notes.append(f"{_fmt(start)} ~ {_fmt(raw_start)} 早于原始状态历史保留期，该段只列出可获得的小时长期统计（聚合值）。")
 
     own = own_entity_ids(runtime)
-    specs: list[tuple[str, str | None, str, str]] = []
+    specs: list[tuple[str, str | None, str, str, bool]] = []
     for c in runtime.room_configs:
         role = "参与控制" if c.role == ROLE_CONTROL else "仅监测"
-        specs.append((f"室温：{c.name}（{role}，权重 {c.weight}）", c.entity_id, "°C", "实测（原始状态变化）"))
+        specs.append((f"室温：{c.name}（{role}，权重 {c.weight}）", c.entity_id, "°C",
+                      "实测（原始状态变化）", True))
     for key, unit, kind, _ in REPORT_SERIES:
-        specs.append((ENTITY_LABELS[key], runtime.entity(key), unit, kind))
+        specs.append((ENTITY_LABELS[key], runtime.entity(key), unit, kind, key in (CONF_OUTDOOR, CONF_RETURN_PIPE)))
     own_labels = {
         "target": ("控制目标室温", "°C", "设定值（本集成计算）"),
         "scheduled_target": ("计划目标室温（不含预热）", "°C", "设定值（本集成计算）"),
@@ -455,7 +456,7 @@ async def _build_report(runtime: FloorHeatingRuntime, now: datetime, start: date
         "away_today": ("今天离家", "", "本集成开关（零点自动关闭，与今天在家互斥）"),
     }
     for key, (name, unit, kind) in own_labels.items():
-        specs.append((name, own.get(key), unit, kind))
+        specs.append((name, own.get(key), unit, kind, False))
 
     ids = [s[1] for s in specs if s[1]]
     climate = runtime.entity(CONF_CLIMATE)
@@ -476,7 +477,7 @@ async def _build_report(runtime: FloorHeatingRuntime, now: datetime, start: date
             notes.append(f"读取长期统计失败：{err}")
 
     series: list[ReportSeries] = []
-    for name, entity_id, unit, kind in specs:
+    for name, entity_id, unit, kind, sample_temperature in specs:
         if not entity_id:
             series.append(ReportSeries(name, None, unit, kind, note="未配置或实体未注册"))
             continue
@@ -489,8 +490,13 @@ async def _build_report(runtime: FloorHeatingRuntime, now: datetime, start: date
             series.append(ReportSeries(f"{name}（小时统计）", entity_id, unit, "长期统计聚合值（非原始状态）",
                                        rows, ("小时开始", "均值", "最小", "最大", "累计状态")))
         items = states.get(entity_id, [])
-        rows = [(_fmt(st.last_changed), st.state) for st in items]
+        samples = history.to_series(items)
+        if sample_temperature:
+            samples = sample_temperature_history(samples)
+        rows = [(_fmt(at), value) for at, value in samples]
         note = None if items else "所选时段无可获得的状态记录（可能被 Recorder 排除、超出保留期或未运行）"
+        if items and sample_temperature:
+            note = "实测温度按原始状态变化抽样，相邻有效样本至少间隔 10 分钟；缺失及恢复状态单独保留，非均值。"
         series.append(ReportSeries(name, entity_id, unit, kind, rows, note=note))
     if climate and states.get(f"{climate}#attrs"):
         rows = [(_fmt(st.last_updated), st.state, st.attributes.get("preset_mode"), st.attributes.get("temperature"))
