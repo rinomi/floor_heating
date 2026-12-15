@@ -66,7 +66,7 @@ async def async_states(
 
 
 def to_series(states: list[State], attribute: str | None = None) -> Series:
-    """转成 (时间, 值) 序列；不可用 / 未知保留为 None，以标记缺口。"""
+    """转成 (时间, 值) 序列；属性变化不一定更新 last_changed。"""
     out: Series = []
     for st in states:
         if attribute is not None:
@@ -75,7 +75,7 @@ def to_series(states: list[State], attribute: str | None = None) -> Series:
                 value = None
         else:
             value = st.state
-        out.append((st.last_changed, value))
+        out.append((st.last_updated if attribute is not None else st.last_changed, value))
     out.sort(key=lambda s: s[0])
     return out
 

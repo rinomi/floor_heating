@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta
 from statistics import mean
 from typing import Any
 
+from .gate import HVAC_HEAT, HVAC_OFF, Preset, WRITABLE_PRESETS
 from .params import PARAM_SPECS
 from .series import Series, coverage, gaps, grid, resample, to_text, weighted_room
 
@@ -25,7 +27,9 @@ class CalibrationInputs:
     outdoor: Series
     gas: Series
     hvac: Series
-    setpoint: Series
+    preset: Series
+    normal_setpoint: Series
+    eco_setpoint: Series
     raw_history_start: datetime
     """原始状态历史可用的最早时间（now − purge_keep_days）。"""
 
@@ -61,32 +65,46 @@ def calibrate(inputs: CalibrationInputs, params: dict[str, float]) -> Calibratio
     t_out = resample(inputs.outdoor, points)
     gas = resample(inputs.gas, points)
     hvac = resample(inputs.hvac, points, to_text)
-    setpoint = resample(inputs.setpoint, points)
+    presets = resample(inputs.preset, points, to_text)
+    modes = [
+        (preset or "unknown") if h == HVAC_HEAT else HVAC_OFF if h == HVAC_OFF else "unknown"
+        for h, preset in zip(hvac, presets)
+    ]
+    readbacks: dict[str, list[float | None]] = {
+        Preset.NORMAL: resample(inputs.normal_setpoint, points),
+        Preset.ENERGY_SAVING: resample(inputs.eco_setpoint, points),
+    }
+    setpoint = [readbacks[mode][i] if mode in readbacks else None for i, mode in enumerate(modes)]
 
     cov = {
         "室温（加权）": coverage(room),
         "室外温度": coverage(t_out),
         "燃气表": coverage(gas),
         "锅炉采暖模式": coverage(hvac),
-        "出水设定回读": coverage(setpoint),
+        "对应预设的出水设定回读": coverage(setpoint),
     }
     evidence["coverage"] = {k: round(v, 3) for k, v in cov.items()}
     evidence["gaps"] = {
         name: [(a.isoformat(), b.isoformat()) for a, b in gaps(points, values)][:20]
-        for name, values in (("室温（加权）", room), ("室外温度", t_out), ("燃气表", gas))
+        for name, values in (
+            ("室温（加权）", room), ("室外温度", t_out), ("燃气表", gas),
+            ("对应预设的出水设定回读", setpoint),
+        )
     }
     for name, value in cov.items():
         if value < COVERAGE_MIN:
-            reasons.append(f"{name} 覆盖率 {value:.0%} 低于 90%")
+            reasons.append(f"{name} 覆盖率 {value:.2%} 低于 90%")
 
-    heat_share = sum(1 for h in hvac if h == "heat") / len(hvac) if hvac else 0.0
+    mode_counts = Counter(modes)
+    evidence["mode_share"] = {mode: round(count / len(points), 3) for mode, count in mode_counts.items()}
+    heat_share = sum(mode_counts[mode] for mode in WRITABLE_PRESETS) / len(points) if points else 0.0
     evidence["heat_share"] = round(heat_share, 3)
     if heat_share < HEAT_SHARE_MIN:
-        reasons.append(f"所选时段锅炉采暖开启占比 {heat_share:.0%}，不足 90%，不像持续手动采暖")
+        reasons.append(f"所选时段普通或节能采暖占比 {heat_share:.2%}，不足 90%；户外、关闭、快速和未知模式不计入")
 
     samples = [
-        (r, t, s) for r, t, s, h in zip(room, t_out, setpoint, hvac)
-        if r is not None and t is not None and s is not None and h == "heat"
+        (r, t, s) for r, t, s in zip(room, t_out, setpoint)
+        if r is not None and t is not None and s is not None
     ]
     suggested: dict[str, float] = {}
     if samples:
@@ -99,7 +117,7 @@ def calibrate(inputs: CalibrationInputs, params: dict[str, float]) -> Calibratio
         )
         if not params["flow_min"] <= s_mean <= params["flow_max"]:
             reasons.append(f"手动期间平均出水设定 {s_mean:.1f}°C 不在配置上下限内")
-        # 手动设定下的室温偏差折算为出水修正，只估计 P-04；斜率保持默认（数据覆盖的室外范围有限）
+        # 手动设定下的室温偏差折算为出水修正；室外温度覆盖有限，只估计 P-04。
         needed = s_mean - (r_mean - params["comfort_temp"]) * params["target_shift_coef"]
         base = (
             needed
@@ -113,7 +131,7 @@ def calibrate(inputs: CalibrationInputs, params: dict[str, float]) -> Calibratio
         suggested["curve_base"] = base
         evidence["curve_base_note"] = (
             f"按手动期平均设定 {s_mean:.1f}°C、室外 {t_mean:.1f}°C、室温 {r_mean:.1f}°C 估计，"
-            f"限制在默认值 ±{CURVE_BASE_MAX_SHIFT}°C 内；P-05 斜率保留默认值，未据此拟合"
+            f"限制在默认值 ±{CURVE_BASE_MAX_SHIFT}°C 内；P-05 斜率沿用当前值，未据此拟合"
         )
     else:
         reasons.append("没有同时有效的室温、室外温度和出水设定数据")

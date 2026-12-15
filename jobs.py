@@ -52,6 +52,7 @@ from .const import (
 )
 from .core.analysis import AnalysisInputs, TuningDecision, decide_tuning, summarize
 from .core.calibration import CalibrationInputs, calibrate
+from .core.gate import HVAC_HEAT, WRITABLE_PRESETS
 from .core.params import param_label
 from .core.recovery import season_id
 from .core.report import ReportData, ReportSeries, render, sample_temperature_history
@@ -99,6 +100,10 @@ def _series(states: dict, entity_id: str | None, attribute: str | None = None) -
     return history.to_series(states.get(entity_id, []), attribute) if entity_id else []
 
 
+def _preset_series(states: dict, climate: str | None) -> Series:
+    return [(t, RINNAI_PRESETS.get(value, value)) for t, value in _series(states, climate, "preset_mode")]
+
+
 # ---------------------------------------------------------------- FR-17 初始校准
 
 async def async_calibrate(runtime: FloorHeatingRuntime) -> None:
@@ -129,20 +134,28 @@ async def _calibrate(runtime: FloorHeatingRuntime) -> None:
             if end > now:
                 reasons.append("基线时段结束时间晚于当前时间")
             boiler = runtime.boiler_snapshot()
-            if boiler.hvac_mode != "heat" or boiler.stopped:
-                reasons.append("锅炉当前未确认处于用户手动开启的采暖状态，不擅自开炉")
+            if boiler.hvac_mode != HVAC_HEAT or boiler.preset not in WRITABLE_PRESETS:
+                reasons.append("锅炉当前未确认处于普通或节能采暖模式，不擅自开炉")
+            climate = runtime.entity(CONF_CLIMATE)
+            normal = runtime.entity(CONF_SETPOINT_NORMAL)
+            eco = runtime.entity(CONF_SETPOINT_ECO)
             ids = [c.entity_id for c in runtime.room_configs]
             ids += [e for e in (runtime.entity(CONF_OUTDOOR), runtime.entity(CONF_GAS),
-                                runtime.entity(CONF_CLIMATE), runtime.entity(CONF_SETPOINT_NORMAL)) if e]
-            states = await history.async_states(runtime.hass, ids, start, min(end, now))
+                                normal, eco) if e]
+            history_end = min(end, now)
+            states = await history.async_states(runtime.hass, ids, start, history_end)
+            if climate:
+                states.update(await history.async_states(runtime.hass, [climate], start, history_end, attributes=True))
             inputs = CalibrationInputs(
                 start=start,
-                end=min(end, now),
+                end=history_end,
                 room_sensors=_room_series(runtime, states),
                 outdoor=_series(states, runtime.entity(CONF_OUTDOOR)),
                 gas=_series(states, runtime.entity(CONF_GAS)),
-                hvac=_series(states, runtime.entity(CONF_CLIMATE)),
-                setpoint=_series(states, runtime.entity(CONF_SETPOINT_NORMAL)),
+                hvac=_series(states, climate),
+                preset=_preset_series(states, climate),
+                normal_setpoint=_series(states, normal),
+                eco_setpoint=_series(states, eco),
                 raw_history_start=history.raw_history_start(runtime.hass, now),
             )
             result = await runtime.hass.async_add_executor_job(calibrate, inputs, runtime.params)
@@ -177,7 +190,7 @@ async def _calibrate(runtime: FloorHeatingRuntime) -> None:
             runtime.store.data["takeover"] = takeover
             lines = [f"接管时间：{now:%Y-%m-%d %H:%M}", f"基线时段：{period}", f"参数版本：{runtime.param_version}"]
             lines += [f"{param_label(k)} = {v}" for k, v in suggested.items()]
-            lines.append("P-05 斜率保留默认值，未据几天数据拟合；积分从 0 开始。")
+            lines.append("P-05 斜率沿用当前值，未据几天数据拟合；积分从 0 开始。")
             if note := evidence.get("curve_base_note"):
                 lines.append(note)
             if cov := evidence.get("coverage"):
@@ -246,8 +259,6 @@ async def _daily_analysis(runtime: FloorHeatingRuntime, now: datetime) -> dict[s
     states = await history.async_states(runtime.hass, ids, history_start, end)
     if climate:
         states.update(await history.async_states(runtime.hass, [climate], history_start, end, attributes=True))
-    presets = [(t, RINNAI_PRESETS.get(v) if v is not None else None)
-               for t, v in _series(states, climate, "preset_mode")]
     inputs = AnalysisInputs(
         start=history_start,
         end=end,
@@ -262,7 +273,7 @@ async def _daily_analysis(runtime: FloorHeatingRuntime, now: datetime) -> dict[s
         integral=_series(states, own["integral"]),
         freeze=_series(states, own["window_frozen"]),
         hvac=_series(states, climate),
-        preset=presets or None,
+        preset=_preset_series(states, climate) or None,
         burner=_series(states, runtime.entity(CONF_BURNER)) or None,
         illuminance=_series(states, runtime.entity(CONF_ILLUMINANCE)) or None,
         daylight=_daylight(runtime, history_start, end),
