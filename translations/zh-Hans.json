@@ -339,6 +339,9 @@
       },
       "last_analysis": {
         "name": "最近分析"
+      },
+      "thermal_shadow": {
+        "name": "热模型影子预测"
       }
     },
     "binary_sensor": {

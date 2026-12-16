@@ -77,6 +77,20 @@ def _target_attrs(rt: FloorHeatingRuntime) -> dict[str, Any]:
     }
 
 
+def _thermal_attrs(rt: FloorHeatingRuntime) -> dict[str, Any]:
+    """FR-20 影子预测：只展示，不参与控制。"""
+    view = rt.view.get("thermal") or {}
+    th = rt.store.data.get("thermal") or {}
+    return {
+        "note": "影子预测，不参与控制；状态值为按现有 P-10 逻辑开始预热时模型预测的到点室温",
+        **(view.get("plan") or {}),
+        "model_state": view.get("state"),
+        "model": th.get("model"),
+        "readiness": th.get("readiness"),
+        "last_test": th.get("last_test"),
+    }
+
+
 def _round(value: float | None, digits: int = 2) -> float | None:
     return round(value, digits) if value is not None else None
 
@@ -165,6 +179,11 @@ SENSORS: tuple[FHSensorDescription, ...] = (
     FHSensorDescription(
         key="report_error",
         value_fn=lambda rt: (rt.report.get("error") or "—")[:250],
+    ),
+    FHSensorDescription(
+        key="thermal_shadow", **TEMP,
+        value_fn=lambda rt: ((rt.view.get("thermal") or {}).get("plan") or {}).get("room_at_arrival_existing"),
+        attrs_fn=_thermal_attrs,
     ),
     FHSensorDescription(
         key="last_analysis", entity_category=EntityCategory.DIAGNOSTIC,

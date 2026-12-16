@@ -339,6 +339,9 @@
       },
       "last_analysis": {
         "name": "Last analysis"
+      },
+      "thermal_shadow": {
+        "name": "Thermal model shadow prediction"
       }
     },
     "binary_sensor": {

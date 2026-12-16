@@ -69,6 +69,47 @@ def effective_heatup_rate(params: dict[str, float], target: float, t_out: float)
     return params["heatup_rate"] * factor
 
 
+def preheat_start(params: dict[str, float], room: float, target: float, t_out_eff: float, at: datetime) -> datetime:
+    """按 P-10 常数回温速度估计的预热开始时刻（FR-03）。"""
+    rate = effective_heatup_rate(params, target, t_out_eff)
+    planned = target - min(params["comfort_tolerance"], rate * params["arrival_grace"] / 60)
+    return at - timedelta(hours=max(planned - room, 0.0) / rate)
+
+
+def next_rise(
+    now: datetime,
+    cfg: ScheduleConfig,
+    params: dict[str, float],
+    workday_fn: Callable[[date], bool | None],
+    home_today: bool,
+    away_today: bool = False,
+    horizon_h: float = 12,
+) -> tuple[datetime, Mode, float] | None:
+    """未来 horizon_h 小时内第一个目标高于当前时间表目标的时点（FR-20 影子预测用）。"""
+    today = now.date()
+
+    def mode_at(at: datetime) -> Mode:
+        d = at.date()
+        return base_mode(at, cfg, workday_fn(d), home_today and d == today, away_today and d == today)
+
+    current = mode_target(mode_at(now), params)
+    horizon = now + timedelta(hours=horizon_h)
+    boundaries = sorted({time(), cfg.sleep_start, cfg.sleep_end, cfg.away_start, cfg.away_end})
+    found: list[tuple[datetime, Mode, float]] = []
+    day = today
+    while day <= horizon.date():
+        for boundary in boundaries:
+            at = datetime.combine(day, boundary, tzinfo=now.tzinfo)
+            if now < at <= horizon:
+                future = mode_at(at)
+                if away_today and future is Mode.COMFORT:
+                    continue
+                if mode_target(future, params) > current:
+                    found.append((at, future, mode_target(future, params)))
+        day += timedelta(days=1)
+    return min(found, key=lambda f: f[0]) if found else None
+
+
 @dataclass(frozen=True)
 class TargetResult:
     mode: Mode
@@ -131,10 +172,7 @@ def compute_target(
                 continue
             future_target = mode_target(future, params)
             if future_target > best.target:
-                rate = effective_heatup_rate(params, future_target, t_out_eff)
-                planned = future_target - min(params["comfort_tolerance"], rate * params["arrival_grace"] / 60)
-                lead_h = max(planned - room, 0.0) / rate
-                if now + timedelta(hours=lead_h) >= at:
+                if preheat_start(params, room, future_target, t_out_eff, at) <= now:
                     best = TargetResult(current, current_target, future_target, future, at, scheduled_arrival)
         day += timedelta(days=1)
     if (

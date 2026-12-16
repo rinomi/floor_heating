@@ -114,7 +114,8 @@ from .core.room import (
     SensorReading,
     SensorStatus,
 )
-from .core.schedule import ScheduleConfig, parse_time
+from .core import thermal
+from .core.schedule import ScheduleConfig, next_rise, parse_time, preheat_start
 from .core.series import coverage, gaps, grid, resample, to_bool, to_float
 from .storage import FloorHeatingStore
 
@@ -1018,6 +1019,7 @@ class FloorHeatingRuntime:
             self._last_valid_advice_at = now
             self._record(now, EVENT_ADVICE, self._advice_text(advice), {"advice": advice.as_dict()},
                          logbook_entry=False)
+            self._shadow_update(now, room_eval.room_temp, cycle.t_out_eff, boiler, workday_fn)
             changes = self.limit_monitor.update(
                 now, cycle.target.target, room_eval.room_temp,
                 confirmed_setpoint, heating,
@@ -1054,6 +1056,56 @@ class FloorHeatingRuntime:
             forecast_2h=forecast, boiler=boiler,
         )
         return self._finish(now, raised)
+
+    def _shadow_update(
+        self, now: datetime, room: float, t_out: float, boiler: BoilerSnapshot,
+        workday_fn: Callable[[date], bool | None],
+    ) -> None:
+        """FR-20：推进热模型观测器并计算影子预热建议；只展示，不影响控制，异常只记日志。"""
+        try:
+            th = self.store.data.get("thermal") or {}
+            model = th.get("model")
+            if not model:
+                self.view["thermal"] = None
+                return
+            p = tuple(float(model["params"][k]) for k in thermal.NAMES)
+            heat = thermal.heat_now(boiler.hvac_mode if not boiler.stopped else None,
+                                    str(boiler.preset) if boiler.preset else None, boiler.setpoint_readback)
+            lux_state = self._state(CONF_ILLUMINANCE)
+            lux = to_float(lux_state.state) if lux_state else None
+            state = th.get("state") or {}
+            at = dt_util.parse_datetime(state["at"]) if state.get("at") else None
+            if at is None or not timedelta(0) <= now - at <= timedelta(hours=2) or len(state.get("x") or []) != 3:
+                x, at = (room, room, room), now
+            else:
+                x = tuple(state["x"])
+                steps = int((now - at) / thermal.GRID_STEP)
+                if steps:
+                    x = thermal.advance(p, x, thermal.GRID_STEP * steps, room, heat, t_out, lux)
+                    at += thermal.GRID_STEP * steps
+            th["state"] = {"at": at.isoformat(), "x": [round(v, 4) for v in x]}
+            self.store.data["thermal"] = th
+            params = self.params
+            plan = None
+            rise = next_rise(now, self.schedule, params, workday_fn,
+                             self.switch_on(SWITCH_HOME_TODAY), self.switch_on(SWITCH_AWAY_TODAY))
+            if rise:
+                arrival, _mode, target = rise
+                existing = max(preheat_start(params, room, target, t_out, arrival),
+                               arrival - timedelta(hours=params["preheat_lookahead_h"]))
+                if heat[0]:
+                    existing = min(existing, now)
+                plan = thermal.shadow_plan(p, x, now, arrival, target, params["flow_max"], t_out, existing)
+            self.view["thermal"] = {
+                "plan": plan,
+                "state": {"floor": round(x[0], 2), "room": round(x[1], 2), "mass": round(x[2], 2)},
+                "model": model,
+                "readiness": th.get("readiness"),
+                "last_test": th.get("last_test"),
+            }
+        except Exception:  # noqa: BLE001
+            _LOGGER.exception("热模型影子预测更新失败")
+            self.view["thermal"] = None
 
     def _invalidate_observations(self) -> None:
         self.control.confirmed_min_since = None
