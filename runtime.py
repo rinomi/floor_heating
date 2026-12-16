@@ -15,7 +15,7 @@ from typing import Any
 from homeassistant.components import logbook, persistent_notification
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import CALLBACK_TYPE, Context, Event, EventStateChangedData, HomeAssistant, State, callback
-from homeassistant.exceptions import ConfigEntryNotReady
+from homeassistant.exceptions import ConfigEntryNotReady, ServiceValidationError
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.event import (
@@ -81,11 +81,12 @@ from .const import (
     SWITCH_LABELS,
     SWITCH_LEGACY,
     SWITCH_MANUAL,
+    SWITCH_MODEL,
     SWITCH_SEASON,
     STOP_MODE_DEFAULTS,
     WORKDAY_INTEGRATIONS,
 )
-from .core.control import CYCLE_MINUTES, ControlState, CycleInputs, fallback_advice, run_cycle
+from .core.control import CYCLE_MINUTES, ControlState, CycleInputs, CycleResult, fallback_advice, run_cycle
 from .core.gate import (
     ActionKind,
     BoilerSnapshot,
@@ -115,7 +116,7 @@ from .core.room import (
     SensorStatus,
 )
 from .core import thermal
-from .core.schedule import ScheduleConfig, next_rise, parse_time, preheat_start
+from .core.schedule import ScheduleConfig, parse_time
 from .core.series import coverage, gaps, grid, resample, to_bool, to_float
 from .storage import FloorHeatingStore
 
@@ -384,7 +385,36 @@ class FloorHeatingRuntime:
             return value is not False
         return value is True
 
+    def model_blocker(self, now: datetime) -> str | None:
+        from .jobs import THERMAL_PROTOCOL
+
+        if not self.switch_on(SWITCH_ANALYSIS):
+            return "请先开启每日分析与自动调参"
+        th = self.store.data.get("thermal") or {}
+        last = th.get("last_test") or {}
+        if (th.get("protocol") != THERMAL_PROTOCOL or last.get("protocol") != THERMAL_PROTOCOL
+                or (th.get("readiness") or {}).get("ready") is not True):
+            return "热模型盲测尚未达标或最近一次分析未成功"
+        stamp = (th.get("model") or {}).get("fitted_at")
+        fitted = dt_util.parse_datetime(stamp) if isinstance(stamp, str) else None
+        if (not fitted or fitted.tzinfo is None or not timedelta(0) <= now - fitted <= timedelta(hours=26)
+                or last.get("day") != (fitted.date() - timedelta(days=1)).isoformat()):
+            return "热模型已过期或评分日期不匹配"
+        return None
+
+    def disable_invalid_model(self, now: datetime, reason: str | None = None) -> None:
+        if not self.switch_on(SWITCH_MODEL):
+            return
+        reason = reason or self.model_blocker(now)
+        if reason:
+            self.store.data["switches"][SWITCH_MODEL] = False
+            msg = f"{reason}；已关闭热模型调控，恢复原策略。重新启用需手动确认。"
+            self._record(now, EVENT_SWITCH, msg, {"switch": SWITCH_MODEL, "on": False})
+            self._notify_once("model_disabled", "热模型调控已关闭", msg)
+
     async def async_set_switch(self, key: str, on: bool) -> None:
+        if key == SWITCH_MODEL and on and (reason := self.model_blocker(dt_util.now())):
+            raise ServiceValidationError(reason)
         was = self.switch_on(key)
         switches = self.store.data.get("switches")
         if not isinstance(switches, dict):
@@ -399,6 +429,8 @@ class FloorHeatingRuntime:
                 switches[other] = None
         else:
             switches[key] = on
+        if key == SWITCH_ANALYSIS and not on:
+            self.disable_invalid_model(now)
         if (key == SWITCH_MANUAL and on) or (key == SWITCH_SEASON and not on):
             self._invalidate_observations()
         if error := await self.store.async_save(stamp=False):
@@ -821,7 +853,8 @@ class FloorHeatingRuntime:
             today = now.date()
             st = self.hass.states.get(entity_id)
             result[today] = to_bool(st.state) if st else None
-            horizon = (now + timedelta(hours=self.params["preheat_lookahead_h"])).date()
+            horizon_h = 12 if (self.store.data.get("thermal") or {}).get("model") else self.params["preheat_lookahead_h"]
+            horizon = (now + timedelta(hours=horizon_h)).date()
             day = today + timedelta(days=1)
             while day <= horizon:
                 cached = self._workday_cache.get(day)
@@ -908,6 +941,8 @@ class FloorHeatingRuntime:
 
     async def _cycle(self) -> None:
         now = dt_util.now()
+        self.view["thermal"] = None
+        self.disable_invalid_model(now)
         params = self.params
         raised: set[str] = set()
         readings = self._sample_rooms(now)
@@ -983,34 +1018,41 @@ class FloorHeatingRuntime:
         cycle = None
         if reason is None:
             workday_fn = await self._workday_fn(now)
-            cycle = run_cycle(
-                CycleInputs(
-                    now=now,
-                    room=room_eval.room_temp,
-                    room_mask_changed=room_eval.mask_changed,
-                    drop_10min=room_eval.drop_10min,
-                    t_out=t_out,
-                    forecast_2h=tuple(forecast),
-                    window_sensor_open=self._bool(CONF_WINDOW) if self.entity(CONF_WINDOW) else None,
-                    workday_fn=workday_fn,
-                    home_today=self.switch_on(SWITCH_HOME_TODAY),
-                    away_today=self.switch_on(SWITCH_AWAY_TODAY),
-                    cooling_k=float(self.store.data.get("cooling_k") or params["cooling_k_default"]),
-                    last_execution_failed=self._last_failed(),
-                    rise_10min=room_eval.rise_10min,
-                    drop_sensor=room_eval.drop_sensor,
-                    rise_sensor=room_eval.rise_sensor,
-                    confirmed_min_flow=heating is True and confirmed_setpoint == params["flow_min"],
-                    boiler_heating=heating,
-                    stop_feedback_pending=bool(
-                        self.gate.pending and self.gate.pending.get("kind") == ActionKind.HVAC_OFF
-                    ),
-                    eco_stage_enabled=eco_enabled,
-                    base_preset=base_preset,
-                    boiler_preset=str(boiler.preset) if boiler.preset else None,
+            inputs = CycleInputs(
+                now=now,
+                room=room_eval.room_temp,
+                room_mask_changed=room_eval.mask_changed,
+                drop_10min=room_eval.drop_10min,
+                t_out=t_out,
+                forecast_2h=tuple(forecast),
+                window_sensor_open=self._bool(CONF_WINDOW) if self.entity(CONF_WINDOW) else None,
+                workday_fn=workday_fn,
+                home_today=self.switch_on(SWITCH_HOME_TODAY),
+                away_today=self.switch_on(SWITCH_AWAY_TODAY),
+                cooling_k=float(self.store.data.get("cooling_k") or params["cooling_k_default"]),
+                last_execution_failed=self._last_failed(),
+                rise_10min=room_eval.rise_10min,
+                drop_sensor=room_eval.drop_sensor,
+                rise_sensor=room_eval.rise_sensor,
+                confirmed_min_flow=heating is True and confirmed_setpoint == params["flow_min"],
+                boiler_heating=heating,
+                stop_feedback_pending=bool(
+                    self.gate.pending and self.gate.pending.get("kind") == ActionKind.HVAC_OFF
                 ),
-                self.control, params, self.schedule, self.param_version,
+                eco_stage_enabled=eco_enabled,
+                base_preset=base_preset,
+                boiler_preset=str(boiler.preset) if boiler.preset else None,
             )
+            cycle = run_cycle(inputs, self.control, params, self.schedule, self.param_version)
+            candidate = self._shadow_update(inputs, cycle, boiler)
+            if candidate and self.switch_on(SWITCH_MODEL) and authorized and not self.model_blocker(now) and not (
+                cycle.advice.reason["window"] or inputs.room_mask_changed
+                or not boiler.available or boiler.fault
+                or (not boiler.stopped and not flow_in_limits(boiler.setpoint_readback, params))
+                or (room_eval.confidence == "low" and sum(c.role == ROLE_CONTROL for c in self.room_configs) > 1)
+            ):
+                cycle = candidate
+                self.view["thermal"]["selected"] = True
             if cycle.window_reason:
                 self._record(now, EVENT_SKIP, f"冻结积分至 {cycle.state.freeze_until:%H:%M}：{cycle.window_reason}",
                              {"reason": cycle.window_reason})
@@ -1019,7 +1061,6 @@ class FloorHeatingRuntime:
             self._last_valid_advice_at = now
             self._record(now, EVENT_ADVICE, self._advice_text(advice), {"advice": advice.as_dict()},
                          logbook_entry=False)
-            self._shadow_update(now, room_eval.room_temp, cycle.t_out_eff, boiler, workday_fn)
             changes = self.limit_monitor.update(
                 now, cycle.target.target, room_eval.room_temp,
                 confirmed_setpoint, heating,
@@ -1058,16 +1099,16 @@ class FloorHeatingRuntime:
         return self._finish(now, raised)
 
     def _shadow_update(
-        self, now: datetime, room: float, t_out: float, boiler: BoilerSnapshot,
-        workday_fn: Callable[[date], bool | None],
-    ) -> None:
-        """FR-20：推进热模型观测器并计算影子预热建议；只展示，不影响控制，异常只记日志。"""
+        self, inputs: CycleInputs, baseline: CycleResult, boiler: BoilerSnapshot,
+    ) -> CycleResult | None:
+        """只计算一次候选方案，是否送入原闸门由控制周期决定。"""
+        now, room, t_out = inputs.now, inputs.room, baseline.t_out_eff
         try:
             th = self.store.data.get("thermal") or {}
             model = th.get("model")
             if not model:
                 self.view["thermal"] = None
-                return
+                return None
             p = tuple(float(model["params"][k]) for k in thermal.NAMES)
             heat = thermal.heat_now(boiler.hvac_mode if not boiler.stopped else None,
                                     str(boiler.preset) if boiler.preset else None, boiler.setpoint_readback)
@@ -1083,29 +1124,25 @@ class FloorHeatingRuntime:
                 if steps:
                     x = thermal.advance(p, x, thermal.GRID_STEP * steps, room, heat, t_out, lux)
                     at += thermal.GRID_STEP * steps
+            policy = thermal.ThermalPolicy(p, x, t_out)
+            candidate = run_cycle(inputs, self.control, self.params, self.schedule, self.param_version, policy)
             th["state"] = {"at": at.isoformat(), "x": [round(v, 4) for v in x]}
-            self.store.data["thermal"] = th
-            params = self.params
-            plan = None
-            rise = next_rise(now, self.schedule, params, workday_fn,
-                             self.switch_on(SWITCH_HOME_TODAY), self.switch_on(SWITCH_AWAY_TODAY))
-            if rise:
-                arrival, _mode, target = rise
-                existing = max(preheat_start(params, room, target, t_out, arrival),
-                               arrival - timedelta(hours=params["preheat_lookahead_h"]))
-                if heat[0]:
-                    existing = min(existing, now)
-                plan = thermal.shadow_plan(p, x, now, arrival, target, params["flow_max"], t_out, existing)
             self.view["thermal"] = {
-                "plan": plan,
+                "plan": candidate.details,
+                "selected": False,
+                "decision": candidate.decision_summary(),
+                "baseline": baseline.decision_summary(),
                 "state": {"floor": round(x[0], 2), "room": round(x[1], 2), "mass": round(x[2], 2)},
                 "model": model,
                 "readiness": th.get("readiness"),
                 "last_test": th.get("last_test"),
             }
-        except Exception:  # noqa: BLE001
+            return candidate
+        except (ArithmeticError, KeyError, TypeError, ValueError, IndexError, RuntimeError, AttributeError) as err:
             _LOGGER.exception("热模型影子预测更新失败")
             self.view["thermal"] = None
+            self.disable_invalid_model(now, f"热模型计算失败：{err}")
+            return None
 
     def _invalidate_observations(self) -> None:
         self.control.confirmed_min_since = None
@@ -1206,6 +1243,10 @@ class FloorHeatingRuntime:
             recheck = "集成正在卸载"
         elif self.switch_on(SWITCH_MANUAL) or not self.switch_on(SWITCH_SEASON):
             recheck = "下发前复核：总控或手动模式已变化"
+        elif advice.reason.get("strategy") == "thermal" and (
+            not self.switch_on(SWITCH_MODEL) or self.model_blocker(dt_util.now())
+        ):
+            recheck = "下发前复核：热模型授权失效"
         elif not fresh.available or fresh.fault or fresh.hvac_mode != before.hvac_mode or fresh.preset != before.preset:
             recheck = "下发前复核：锅炉状态已变化"
         if recheck or not climate:

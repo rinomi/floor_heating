@@ -51,6 +51,7 @@ SWITCH_MANUAL: Final = "manual"
 SWITCH_HOME_TODAY: Final = "home_today"
 SWITCH_AWAY_TODAY: Final = "away_today"
 SWITCH_ANALYSIS: Final = "auto_tune"
+SWITCH_MODEL: Final = "model_control"
 SOURCE_ANALYSIS: Final = "analysis"
 SWITCH_LABELS: Final = {
     SWITCH_SEASON: "采暖季总控",
@@ -58,6 +59,7 @@ SWITCH_LABELS: Final = {
     SWITCH_HOME_TODAY: "今天在家",
     SWITCH_AWAY_TODAY: "今天离家",
     SWITCH_ANALYSIS: "每日分析与自动调参",
+    SWITCH_MODEL: "热模型调控",
 }
 # 只对当天有效、零点自动关闭的开关；二者互斥
 DAY_SWITCHES: Final = {SWITCH_HOME_TODAY: SWITCH_AWAY_TODAY, SWITCH_AWAY_TODAY: SWITCH_HOME_TODAY}

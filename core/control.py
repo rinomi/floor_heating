@@ -11,7 +11,8 @@ from typing import Any
 
 from .models import Advice, AdviceKind, Mode
 from .params import DEVICE_FLOW_STEP, FALLBACK_FLOW_C
-from .schedule import ScheduleConfig, TargetResult, compute_target
+from .schedule import ScheduleConfig, TargetResult, compute_target, next_rise, preheat_start
+from .thermal import ThermalPolicy, shadow_plan
 
 CYCLE_MINUTES = 10
 REFERENCE_ROOM = 20.0
@@ -172,9 +173,11 @@ class ControlState:
     eco_stage: bool = False
     """舒适过热时已切到节能模式、尚未停供（D-27）。"""
     eco_confirmed_since: datetime | None = None
+    model_preheat: bool = False
 
     def as_dict(self) -> dict[str, Any]:
         return {
+            "model_preheat": self.model_preheat,
             "integral": self.integral,
             "heat_demand": self.heat_demand,
             "freeze_until": self.freeze_until.isoformat() if self.freeze_until else None,
@@ -196,6 +199,7 @@ class ControlState:
             return datetime.fromisoformat(v) if v else None
 
         return cls(
+            model_preheat=data.get("model_preheat") is True,
             integral=float(data.get("integral", 0.0)),
             heat_demand=data.get("heat_demand"),
             freeze_until=ts(data.get("freeze_until")),
@@ -246,6 +250,14 @@ class CycleResult:
     integral_note: str
     details: dict[str, Any] = field(default_factory=dict)
 
+    def decision_summary(self) -> dict[str, Any]:
+        return {
+            "mode": self.target.mode_label, "target": self.target.target,
+            "heat_demand": self.advice.heat_demand,
+            "flow": self.advice.flow_setpoint_c if self.advice.heat_demand else None,
+            "preset": self.advice.preset if self.advice.heat_demand else None,
+        }
+
 
 def run_cycle(
     inputs: CycleInputs,
@@ -253,13 +265,33 @@ def run_cycle(
     params: dict[str, float],
     schedule: ScheduleConfig,
     param_version: str,
+    policy: ThermalPolicy | None = None,
 ) -> CycleResult:
     now = inputs.now
     t_eff = effective_outdoor(inputs.t_out, inputs.forecast_2h)
     target = compute_target(
         now, inputs.room, t_eff, schedule, params, inputs.workday_fn, inputs.home_today,
-        inputs.away_today, state.preheat_at, state.preheat_for, state.last_target,
+        inputs.away_today, None if state.model_preheat else state.preheat_at, state.preheat_for, state.last_target,
     )
+    details: dict[str, Any] = {}
+    if policy:
+        target = TargetResult(target.mode, target.scheduled_target, target.scheduled_target,
+                              scheduled_arrival_at=target.scheduled_arrival_at)
+        rise = next_rise(now, schedule, params, inputs.workday_fn, inputs.home_today, inputs.away_today)
+        if rise:
+            arrival, mode, goal = rise
+            existing = max(preheat_start(params, inputs.room, goal, t_eff, arrival),
+                           arrival - timedelta(hours=params["preheat_lookahead_h"]))
+            if inputs.boiler_heating:
+                existing = min(existing, now)
+            details = shadow_plan(policy.params, policy.state, now, arrival, goal, params["flow_max"], t_eff, existing)
+            start = datetime.fromisoformat(details["model_start_at"]) if details["model_start_at"] else None
+            held = (state.model_preheat and state.preheat_at == arrival
+                    and state.preheat_for == mode and state.last_target == goal)
+            # 已供暖时，避免停供后受最短停供时间限制而错过启动窗口。
+            reserve = CYCLE_MINUTES + (params["min_off_min"] if inputs.boiler_heating else 0)
+            if held or start is None or (start < arrival and start <= now + timedelta(minutes=reserve)):
+                target = replace(target, target=goal, preheat_for=mode, preheat_at=arrival)
 
     freeze_until, window_reason = state.freeze_until, None
     if not inputs.room_mask_changed:
@@ -342,6 +374,9 @@ def run_cycle(
     demand, stop_reason = next_heat_demand(
         previous_demand, previous_reason, effective_mode, inputs.room, target.target, params, stop_ready,
     )
+    if policy and not demand and stop_reason is DemandStopReason.LOW_MODE:
+        if target.preheat_for or not policy.can_coast(params["min_off_min"] + CYCLE_MINUTES, target.target):
+            demand, stop_reason = True, None
     if not demand:
         eco_stage, eco_since = False, None
     curve = curve_flow(params, t_eff, target.target)
@@ -354,7 +389,9 @@ def run_cycle(
         dt_h = max(dt_h, 0.0)
 
     integral = state.integral
-    if frozen:
+    if policy:
+        note = "热模型调控，保留原曲线积分"
+    elif frozen:
         note = "开窗冻结，不累加"
     elif not demand or state.heat_demand is False:
         note = "供暖需求关闭，不累加"
@@ -371,6 +408,9 @@ def run_cycle(
     flow = (
         int(params["flow_min"]) if comfort_overheat or eco_stage else quantize_flow(curve + integral, params)
     )
+    if policy and demand and not comfort_overheat and not eco_stage:
+        duration = target.preheat_at - now if target.preheat_at else timedelta(hours=2)
+        flow = policy.flow_for(duration, target.target, int(params["flow_min"]), int(params["flow_max"]))
 
     arrival_at, arrival_for = target.preheat_at, target.preheat_for
     if (
@@ -393,6 +433,7 @@ def run_cycle(
 
     new_state = replace(
         state,
+        model_preheat=policy is not None and target.preheat_at is not None,
         integral=integral,
         heat_demand=demand,
         freeze_until=freeze_until if frozen else None,
@@ -418,6 +459,7 @@ def run_cycle(
         param_version=param_version,
         preset=preset,
         reason={
+            "strategy": "thermal" if policy else "curve",
             "mode": target.mode_label,
             "target": round(target.target, 2),
             "room": round(inputs.room, 2),
@@ -437,7 +479,7 @@ def run_cycle(
             "arrival_at": arrival_at.isoformat() if arrival_at else None,
         },
     )
-    return CycleResult(advice, new_state, target, t_eff, curve, window_reason, note)
+    return CycleResult(advice, new_state, target, t_eff, curve, window_reason, note, details)
 
 
 def fallback_advice(now: datetime, param_version: str, reason: str, boiler_state: dict[str, Any]) -> Advice:

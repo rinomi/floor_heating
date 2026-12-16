@@ -402,6 +402,9 @@
       "away_today": {
         "name": "Away today"
       },
+      "model_control": {
+        "name": "Thermal model control"
+      },
       "auto_tune": {
         "name": "Daily analysis & auto-tuning"
       }

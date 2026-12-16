@@ -14,7 +14,7 @@
   "issue_tracker": "https://github.com/rinomi/floor_heating/issues",
   "requirements": [],
   "single_config_entry": false,
-  "version": "0.1.6",
+  "version": "0.1.7",
   "after_dependencies": [
     "logbook",
     "workday",

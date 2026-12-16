@@ -1,4 +1,4 @@
-"""FR-20 热模型影子预测：三状态灰箱 RC 模型，只做预测与验证，不参与控制。
+"""FR-20/21 三状态灰箱 RC 模型：盲测、影子与正式调控共用的温度预测。
 
 方法参照 Bacher & Madsen (2011) 的建筑热动态灰箱模型（doi:10.1016/j.enbuild.2011.02.005），
 状态为地暖层 Tf、室温 Tr、建筑蓄热 Tm：
@@ -41,6 +41,7 @@ LUX_CAP = 1000.0
 READY_EVENTS = 3
 READY_RMSE = 0.3
 READY_DAYS = 7
+MIN_TRAIN_POINTS = timedelta(days=3) // GRID_STEP
 
 
 @dataclass
@@ -86,8 +87,7 @@ def _fill(values: Sequence[float | None], default: float | None = None) -> list[
         if v is not None:
             last = v
         out.append(last)
-    first = next((v for v in out if v is not None), None)
-    return [first if v is None else v for v in out]
+    return out
 
 
 def build_data(
@@ -109,7 +109,8 @@ def build_data(
         {eid: (w, resample(s, points)) for eid, (w, s) in room_sensors.items()}, len(points)
     )
     t_out = _fill(resample(outdoor, points))
-    if t_out and t_out[0] is None:
+    first = next((i for i, v in enumerate(t_out) if v is not None), None)
+    if first is None:
         return None
     hv = resample(hvac, points, to_text)
     pr = resample(preset, points, to_text)
@@ -125,7 +126,8 @@ def build_data(
         heat.append(1.0 if on else 0.0)
         setpoint.append(float(s) if on else 0.0)
     sol = [min(max(v, 0.0), LUX_CAP) / LUX_CAP if v is not None else 0.0 for v in lux]
-    return ThermalData(points, room, heat, setpoint, [float(v) for v in t_out], sol)
+    return ThermalData(points[first:], room[first:], heat[first:], setpoint[first:],
+                       [v for v in t_out[first:] if v is not None], sol[first:])
 
 
 # ---------------------------------------------------------------- 模型
@@ -155,19 +157,15 @@ def simulate(p: Sequence[float], x0: Sequence[float], data: ThermalData, i0: int
     return out
 
 
-def observe_step(p: Sequence[float], x: Sequence[float], data: ThermalData, i: int) -> tuple[float, float, float]:
-    """用 i 点实测校正状态，再推进一步。"""
-    y = data.room[i]
-    if y is not None:
-        e = y - x[1]
-        x = (x[0] + OBSERVER_GAIN[0] * e, x[1] + OBSERVER_GAIN[1] * e, x[2] + OBSERVER_GAIN[2] * e)
-    return step(p, x, data.heat[i], data.setpoint[i], data.t_out[i], data.sol[i])
+def _correct(x: Sequence[float], room: float | None) -> tuple[float, float, float]:
+    e = room - x[1] if room is not None else 0.0
+    return x[0] + OBSERVER_GAIN[0] * e, x[1] + OBSERVER_GAIN[1] * e, x[2] + OBSERVER_GAIN[2] * e
 
 
 def observe(p: Sequence[float], x0: Sequence[float], data: ThermalData, i1: int | None = None) -> tuple[float, float, float]:
     x = tuple(x0)
     for i in range(len(data.heat) if i1 is None else i1):
-        x = observe_step(p, x, data, i)
+        x = step(p, _correct(x, data.room[i]), data.heat[i], data.setpoint[i], data.t_out[i], data.sol[i])
     return x  # type: ignore[return-value]
 
 
@@ -217,7 +215,7 @@ def fit(
     n = len(data.heat) if train_end is None else train_end
     tr0 = initial_room(data)
     idx = [i for i in range(n) if data.room[i] is not None]
-    if tr0 is None or len(idx) < 288:
+    if tr0 is None or len(idx) < MIN_TRAIN_POINTS:
         return None
     ys = [data.room[i] for i in idx]
 
@@ -282,38 +280,40 @@ def _rmse(errors: Sequence[float]) -> float | None:
     return round(math.sqrt(sum(e * e for e in errors) / len(errors)), 3) if errors else None
 
 
-def blind_test(fit_result: FitResult, data: ThermalData, test_start: int) -> BlindTest:
-    """参数只来自训练段；观测器用实测推进到每个起点，再不校正地预测 2/4/6 小时后的室温。"""
+def blind_test(fit_result: FitResult, data: ThermalData, test_start: int, test_end: int | None = None) -> BlindTest:
+    """只在测试日取起点，跨日实测仅作评分；保持起点供暖、设定和室外温度，不计日照。"""
     p = fit_result.params
     x = observe(p, fit_result.x0, data, test_start)
     n = len(data.heat)
     model: dict[int, list[float]] = {h: [] for h in HORIZONS_H}
     base: dict[int, list[float]] = {h: [] for h in HORIZONS_H}
     events: list[dict[str, Any]] = []
-    for i in range(test_start, n):
+    for i in range(test_start, n if test_end is None else test_end):
+        last = data.room[i]
+        x = _correct(x, last)
         is_event = (
             data.heat[i] > 0 and i >= EVENT_STOP_STEPS
             and not any(data.heat[i - EVENT_STOP_STEPS:i])
         )
-        if (i - test_start) % ORIGIN_STEP == 0 or is_event:
-            last = next((data.room[j] for j in range(i - 1, max(i - 7, -1), -1) if data.room[j] is not None), None)
-            for hz in HORIZONS_H if not is_event else (EVENT_HORIZON_H,):
+        regular = (i - test_start) % ORIGIN_STEP == 0
+        if last is not None and (regular or is_event):
+            for hz in HORIZONS_H if regular else (EVENT_HORIZON_H,):
                 k = i + hz * 12
-                if k >= n or data.room[k] is None or last is None:
+                if k >= n or data.room[k] is None:
                     continue
-                pred = simulate(p, x, data, i, k + 1)[-1]
+                pred = _room_at(p, x, k - i, 0 if data.heat[i] else None, data.setpoint[i], data.t_out[i])
                 err = pred - data.room[k]
-                if is_event:
+                if is_event and hz == EVENT_HORIZON_H:
                     events.append({
                         "at": data.times[i].isoformat(),
                         "error_4h": round(err, 3),
                         "persistence_error_4h": round(last - data.room[k], 3),
                         "actual_rise_4h": round(data.room[k] - last, 3),
                     })
-                if (i - test_start) % ORIGIN_STEP == 0:
+                if regular:
                     model[hz].append(err)
                     base[hz].append(last - data.room[k])
-        x = observe_step(p, x, data, i)
+        x = step(p, x, data.heat[i], data.setpoint[i], data.t_out[i], data.sol[i])
     horizons = {
         h: {"model_rmse": _rmse(model[h]), "persistence_rmse": _rmse(base[h]), "n": len(model[h])}
         for h in HORIZONS_H
@@ -355,7 +355,7 @@ def readiness(records: Sequence[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
-# ---------------------------------------------------------------- 影子规划
+# ---------------------------------------------------------------- 共享规划
 
 def _room_at(p: Sequence[float], x: Sequence[float], steps: int, start_step: int | None,
              flow: float, t_out: float) -> float:
@@ -390,7 +390,7 @@ def shadow_plan(
                 lo = mid
             else:
                 hi = mid - 1
-        suggested = now + GRID_STEP * lo
+        suggested = arrival if lo == steps else now + GRID_STEP * lo
     existing = _room_at(p, x, steps, to_step(existing_start), flow, t_out)
     return {
         "arrival_at": arrival.isoformat(),
@@ -405,6 +405,43 @@ def shadow_plan(
     }
 
 
+@dataclass(frozen=True)
+class ThermalPolicy:
+    params: tuple[float, ...]
+    state: tuple[float, ...]
+    outdoor: float
+
+    def __post_init__(self) -> None:
+        if len(self.params) != len(NAMES) or not all(
+            (0 if name == "b3" else PARAM_MIN) <= v <= PARAM_MAX for name, v in zip(NAMES, self.params)
+        ):
+            raise ValueError("热模型参数无效")
+        if len(self.state) != 3 or not all(STATE_MIN <= v <= STATE_MAX for v in self.state):
+            raise ValueError("热模型状态无效")
+        if not math.isfinite(self.outdoor):
+            raise ValueError("热模型室外温度无效")
+
+    def can_coast(self, minutes: float, target: float) -> bool:
+        """停供后至下次允许恢复前，每一步都要能守住低目标。"""
+        x = self.state
+        for _ in range(math.ceil(minutes / 5)):
+            x = step(self.params, x, 0, 0, self.outdoor, 0)
+            if x[1] <= target:
+                return False
+        return True
+
+    def flow_for(self, duration: timedelta, target: float, low: int, high: int) -> int:
+        """选能达到目标的最低整数设定，无法达到时保持上限。"""
+        steps = max(1, duration // GRID_STEP)
+        while low < high:
+            mid = (low + high) // 2
+            if _room_at(self.params, self.state, steps, 0, mid, self.outdoor) >= target:
+                high = mid
+            else:
+                low = mid + 1
+        return low
+
+
 def heat_now(hvac: str | None, preset: str | None, setpoint: float | None) -> tuple[float, float]:
     on = hvac == "heat" and preset in HEAT_PRESETS and setpoint is not None
     return (1.0, float(setpoint)) if on else (0.0, 0.0)
@@ -413,9 +450,7 @@ def heat_now(hvac: str | None, preset: str | None, setpoint: float | None) -> tu
 def advance(p: Sequence[float], x: Sequence[float], elapsed: timedelta, room: float | None,
             heat: tuple[float, float], t_out: float, lux: float | None) -> tuple[float, float, float]:
     """运行时推进观测器：先用当前实测校正，再按经过时间分步推进（最多 2 小时）。"""
-    if room is not None:
-        e = room - x[1]
-        x = (x[0] + OBSERVER_GAIN[0] * e, x[1] + OBSERVER_GAIN[1] * e, x[2] + OBSERVER_GAIN[2] * e)
+    x = _correct(x, room)
     sol = min(max(to_float(lux) or 0.0, 0.0), LUX_CAP) / LUX_CAP
     steps = min(max(round(elapsed / GRID_STEP), 0), 24)
     for _ in range(steps):

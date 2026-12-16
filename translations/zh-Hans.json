@@ -402,6 +402,9 @@
       "away_today": {
         "name": "今天离家"
       },
+      "model_control": {
+        "name": "热模型调控"
+      },
       "auto_tune": {
         "name": "每日分析与自动调参"
       }

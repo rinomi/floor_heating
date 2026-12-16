@@ -78,11 +78,14 @@ def _target_attrs(rt: FloorHeatingRuntime) -> dict[str, Any]:
 
 
 def _thermal_attrs(rt: FloorHeatingRuntime) -> dict[str, Any]:
-    """FR-20 影子预测：只展示，不参与控制。"""
+    """FR-20/21：建议与本周期实际选用的策略分开显示。"""
     view = rt.view.get("thermal") or {}
     th = rt.store.data.get("thermal") or {}
     return {
-        "note": "影子预测，不参与控制；状态值为按现有 P-10 逻辑开始预热时模型预测的到点室温",
+        "note": "状态值为按 P-10 开始预热的到点室温估算；selected 表示本周期选择模型建议，不代表锅炉已执行",
+        "selected": view.get("selected", False),
+        "decision": view.get("decision"),
+        "baseline": view.get("baseline"),
         **(view.get("plan") or {}),
         "model_state": view.get("state"),
         "model": th.get("model"),
