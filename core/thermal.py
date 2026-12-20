@@ -7,9 +7,11 @@
     dTr = b1·(Tf − Tr) − b2·(Tr − To) + b3·sol + c1·(Tm − Tr)
     dTm = c2·(Tr − Tm)
 
-h 为供热标志（采暖且为普通 / 节能预设），S 为出水设定，To 为室外温度，sol 为照度 / 1000 lx。
+h 为供热输入：有燃烧状态时取每 5 分钟内采暖燃烧占比，否则取供热标志（采暖且为普通 / 节能预设）；
+S 为出水设定，To 为室外温度，sol 为照度 / 1000 lx。预测未来时燃烧占比未知，按训练期内
+需求开启时同室外温度档的平均燃烧占比估计。
 与文献不同的简化（待影子期盲测检验）：地暖层按一阶跟随出水设定；固定增益观测器代替卡尔曼滤波；
-最小二乘代替最大似然。纯 Python 实现，不依赖 numpy。
+最小二乘代替最大似然，并以弱先验让参数靠近上一版。纯 Python 实现，不依赖 numpy。
 """
 
 from __future__ import annotations
@@ -37,6 +39,14 @@ EVENT_STOP_STEPS = 24
 EVENT_HORIZON_H = 4
 HEAT_PRESETS = ("normal", "energy_saving")
 LUX_CAP = 1000.0
+BURNING_STATES = ("Burning", "燃烧中", "32")
+DUTY_BIN_C = 2.0
+DUTY_BIN_MIN_POINTS = 36
+"""室外温度档至少 3 小时需求开启数据才单独取均值，否则用总体均值。"""
+PRIOR_WEIGHT = 1.0
+"""对数参数偏离上一版的残差权重（与室温残差 °C 同量纲比较）。"""
+GUARDED = ("a1", "a2", "b1", "b2")
+"""全量拟合时这些参数贴到上下界即不发布。"""
 
 READY_EVENTS = 3
 READY_RMSE = 0.3
@@ -52,6 +62,14 @@ class ThermalData:
     setpoint: list[float]
     t_out: list[float]
     sol: list[float]
+    demand: list[float] | None = None
+    """供热需求标志（0/1），用于回温事件判定和预测；缺省等于 heat。"""
+    burner: bool = False
+    """heat 是否为燃烧占比。"""
+
+    def __post_init__(self) -> None:
+        if self.demand is None:
+            self.demand = list(self.heat)
 
 
 @dataclass
@@ -60,13 +78,18 @@ class FitResult:
     x0: tuple[float, float, float]
     rmse: float
     points: int
+    duty: dict[str, Any] | None = None
+    """训练段的期望燃烧占比表；None 表示供热输入为需求标志。"""
 
     def as_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "params": {k: round(v, 5) for k, v in zip(NAMES, self.params)},
             "rmse": round(self.rmse, 3),
             "points": self.points,
         }
+        if self.duty is not None:
+            out["duty"] = self.duty
+        return out
 
 
 @dataclass
@@ -90,6 +113,66 @@ def _fill(values: Sequence[float | None], default: float | None = None) -> list[
     return out
 
 
+def _burn_fraction(series: Sequence, points: Sequence[datetime], states: Sequence[str]) -> list[float | None]:
+    """每个 5 分钟格内采暖燃烧时间占已知时间的比例；已知时间不足半格为 None。
+
+    unavailable / unknown 经 to_text 转为 None，不计入已知时间，由调用方按期望占比补齐。
+    """
+    out: list[float | None] = []
+    samples = [(t, to_text(v)) for t, v in series]
+    j = 0
+    current: str | None = None
+    for t0 in points:
+        t1 = t0 + GRID_STEP
+        while j < len(samples) and samples[j][0] <= t0:
+            current = samples[j][1]
+            j += 1
+        known = on = 0.0
+        cursor, state, k = t0, current, j
+        while True:
+            nxt = samples[k][0] if k < len(samples) and samples[k][0] < t1 else t1
+            span = (nxt - cursor).total_seconds()
+            if state is not None:
+                known += span
+                if state in states:
+                    on += span
+            if nxt >= t1:
+                break
+            cursor, state = nxt, samples[k][1]
+            k += 1
+        out.append(on / known if known >= GRID_STEP.total_seconds() / 2 else None)
+    return out
+
+
+def _duty_table(demand: Sequence[float], duty: Sequence[float | None], t_out: Sequence[float],
+                end: int) -> dict[str, Any] | None:
+    bins: dict[int, list[float]] = {}
+    for i in range(min(end, len(demand))):
+        if demand[i] and duty[i] is not None:
+            bins.setdefault(math.floor(t_out[i] / DUTY_BIN_C), []).append(duty[i])  # type: ignore[arg-type]
+    values = [v for b in bins.values() for v in b]
+    if not values:
+        return None
+    return {
+        "mean": round(sum(values) / len(values), 3),
+        "bins": {str(k): round(sum(v) / len(v), 3) for k, v in sorted(bins.items()) if len(v) >= DUTY_BIN_MIN_POINTS},
+    }
+
+
+def duty_table(data: ThermalData, end: int | None = None) -> dict[str, Any] | None:
+    """[0, end) 内需求开启时按室外温度分档的平均燃烧占比；供热输入不是燃烧占比时为 None。"""
+    if not data.burner:
+        return None
+    return _duty_table(data.demand, data.heat, data.t_out, len(data.heat) if end is None else end)  # type: ignore[arg-type]
+
+
+def expected_duty(table: dict[str, Any] | None, t_out: float) -> float:
+    """需求开启时的期望供热输入；无燃烧占比表时为 1（需求标志口径）。"""
+    if not table:
+        return 1.0
+    return float(table["bins"].get(str(math.floor(t_out / DUTY_BIN_C)), table["mean"]))
+
+
 def build_data(
     start: datetime,
     end: datetime,
@@ -100,8 +183,13 @@ def build_data(
     normal_setpoint: Sequence,
     eco_setpoint: Sequence,
     illuminance: Sequence | None = None,
+    burner: Sequence | None = None,
+    burning_states: Sequence[str] = BURNING_STATES,
 ) -> ThermalData | None:
-    """把状态变化序列整理成 5 分钟网格；缺少室外温度时返回 None。"""
+    """把状态变化序列整理成 5 分钟网格；缺少室外温度时返回 None。
+
+    有燃烧状态历史时，供热输入取燃烧占比；燃烧状态未知的格按同室外温度档的期望占比补齐（需求关闭时为 0）。
+    """
     points = grid(start, end)
     if not points:
         return None
@@ -117,17 +205,38 @@ def build_data(
     normal = _fill(resample(normal_setpoint, points))
     eco = _fill(resample(eco_setpoint, points))
     lux = resample(illuminance or [], points)
-    heat, setpoint = [], []
+    duty = _burn_fraction(burner, points, burning_states) if burner else None
+    use_burner = duty is not None and any(v is not None for v in duty[first:])
+    demand, setpoint = [], []
+    last = 0.0
+    on_prev, s_prev = False, None
     for i in range(len(points)):
-        on = hv[i] == "heat" and pr[i] in HEAT_PRESETS
-        s = (eco[i] if pr[i] == "energy_saving" else normal[i]) if on else None
-        if s is None:
-            on = False
-        heat.append(1.0 if on else 0.0)
-        setpoint.append(float(s) if on else 0.0)
+        if hv[i] is None:
+            # 锅炉状态未知（unavailable / 无记录）沿用上一状态，避免误判为停供后回温
+            on, s = on_prev, s_prev
+        else:
+            on = hv[i] == "heat" and pr[i] in HEAT_PRESETS
+            s = (eco[i] if pr[i] == "energy_saving" else normal[i]) if on else None
+            if s is None:
+                on = False
+        if on:
+            last = float(s)  # type: ignore[arg-type]
+        on_prev, s_prev = on, s
+        demand.append(1.0 if on else 0.0)
+        # 燃烧占比口径下，需求关闭时残余燃烧沿用最近一次设定
+        setpoint.append(float(s) if on else (last if use_burner else 0.0))
     sol = [min(max(v, 0.0), LUX_CAP) / LUX_CAP if v is not None else 0.0 for v in lux]
-    return ThermalData(points[first:], room[first:], heat[first:], setpoint[first:],
-                       [v for v in t_out[first:] if v is not None], sol[first:])
+    t_out_f = [v for v in t_out[first:] if v is not None]
+    if use_burner:
+        assert duty is not None
+        d, dm = duty[first:], demand[first:]
+        table = _duty_table(dm, d, t_out_f, len(d))
+        heat = [v if v is not None else (expected_duty(table, to) if on else 0.0)
+                for v, on, to in zip(d, dm, t_out_f)]
+    else:
+        heat = demand[first:]
+    return ThermalData(points[first:], room[first:], heat, setpoint[first:], t_out_f, sol[first:],
+                       demand[first:], use_burner)
 
 
 # ---------------------------------------------------------------- 模型
@@ -210,19 +319,27 @@ def fit(
     seed: int = 0,
     restarts: int = 2,
     max_iter: int = 40,
+    prior: tuple[float, ...] | None = None,
 ) -> FitResult | None:
-    """在 [0, train_end) 上拟合；仿真从头连续进行，只在有实测的训练点计算残差。"""
+    """在 [0, train_end) 上拟合；仿真从头连续进行，只在有实测的训练点计算残差。
+
+    prior 为上一版参数时，另加 PRIOR_WEIGHT·(ln p − ln p_prev) 残差，让低激励数据下参数不随意跳变。
+    """
     n = len(data.heat) if train_end is None else train_end
     tr0 = initial_room(data)
     idx = [i for i in range(n) if data.room[i] is not None]
     if tr0 is None or len(idx) < MIN_TRAIN_POINTS:
         return None
     ys = [data.room[i] for i in idx]
+    log_prior = [math.log(max(v, PARAM_MIN)) for v in prior] if prior else None
 
     def residuals(q: list[float]) -> list[float]:
         p, x0 = _decode(q, tr0)
         sim = simulate(p, x0, data, 0, n)
-        return [sim[i] - y for i, y in zip(idx, ys)]
+        r = [sim[i] - y for i, y in zip(idx, ys)]
+        if log_prior:
+            r += [PRIOR_WEIGHT * (a - b) for a, b in zip(q[:7], log_prior)]
+        return r
 
     rng = random.Random(seed)
     starts = [list(start or DEFAULT_PARAMS)]
@@ -271,7 +388,14 @@ def fit(
             best = (cost, q)
     assert best is not None
     p, x0 = _decode(best[1], tr0)
-    return FitResult(p, x0, math.sqrt(best[0] / len(idx)), len(idx))
+    fit_r = residuals(best[1])[:len(idx)]
+    return FitResult(p, x0, math.sqrt(sum(v * v for v in fit_r) / len(idx)), len(idx), duty_table(data, n))
+
+
+def bound_hits(params: Sequence[float]) -> list[str]:
+    """GUARDED 中贴到上下界（5% 以内）的参数名。"""
+    return [k for k, v in zip(NAMES, params)
+            if k in GUARDED and (v <= PARAM_MIN * 1.05 or v >= PARAM_MAX * 0.95)]
 
 
 # ---------------------------------------------------------------- 盲测
@@ -281,10 +405,12 @@ def _rmse(errors: Sequence[float]) -> float | None:
 
 
 def blind_test(fit_result: FitResult, data: ThermalData, test_start: int, test_end: int | None = None) -> BlindTest:
-    """只在测试日取起点，跨日实测仅作评分；保持起点供暖、设定和室外温度，不计日照。"""
+    """只在测试日取起点，跨日实测仅作评分；保持起点供暖需求、设定和室外温度，不计日照。
+    燃烧占比口径下，需求开启时按训练段同室外温度档的期望燃烧占比预测，不读取未来实际燃烧。"""
     p = fit_result.params
     x = observe(p, fit_result.x0, data, test_start)
     n = len(data.heat)
+    demand = data.demand or data.heat
     model: dict[int, list[float]] = {h: [] for h in HORIZONS_H}
     base: dict[int, list[float]] = {h: [] for h in HORIZONS_H}
     events: list[dict[str, Any]] = []
@@ -292,16 +418,17 @@ def blind_test(fit_result: FitResult, data: ThermalData, test_start: int, test_e
         last = data.room[i]
         x = _correct(x, last)
         is_event = (
-            data.heat[i] > 0 and i >= EVENT_STOP_STEPS
-            and not any(data.heat[i - EVENT_STOP_STEPS:i])
+            demand[i] > 0 and i >= EVENT_STOP_STEPS
+            and not any(demand[i - EVENT_STOP_STEPS:i])
         )
         regular = (i - test_start) % ORIGIN_STEP == 0
         if last is not None and (regular or is_event):
+            duty = expected_duty(fit_result.duty, data.t_out[i])
             for hz in HORIZONS_H if regular else (EVENT_HORIZON_H,):
                 k = i + hz * 12
                 if k >= n or data.room[k] is None:
                     continue
-                pred = _room_at(p, x, k - i, 0 if data.heat[i] else None, data.setpoint[i], data.t_out[i])
+                pred = _room_at(p, x, k - i, 0 if demand[i] else None, data.setpoint[i], data.t_out[i], duty)
                 err = pred - data.room[k]
                 if is_event and hz == EVENT_HORIZON_H:
                     events.append({
@@ -358,10 +485,10 @@ def readiness(records: Sequence[dict[str, Any]]) -> dict[str, Any]:
 # ---------------------------------------------------------------- 共享规划
 
 def _room_at(p: Sequence[float], x: Sequence[float], steps: int, start_step: int | None,
-             flow: float, t_out: float) -> float:
-    """start_step 之前不供热、之后按 flow 持续供热（None 表示全程不供热），不计日照。"""
+             flow: float, t_out: float, duty: float = 1.0) -> float:
+    """start_step 之前不供热、之后按 flow 和期望供热输入 duty 持续供热（None 表示全程不供热），不计日照。"""
     for k in range(steps):
-        h = 1.0 if start_step is not None and k >= start_step else 0.0
+        h = duty if start_step is not None and k >= start_step else 0.0
         x = step(p, x, h, flow, t_out, 0.0)
     return x[1]
 
@@ -375,23 +502,24 @@ def shadow_plan(
     flow: float,
     t_out: float,
     existing_start: datetime | None,
+    duty: float = 1.0,
 ) -> dict[str, Any]:
     """按模型估算：到点达到目标的最晚开始供热时刻，以及按现有逻辑开始时刻的到点室温。"""
     steps = max(int((arrival - now) / GRID_STEP), 0)
     def to_step(at: datetime | None) -> int:
         return 0 if at is None or at <= now else min(int((at - now) / GRID_STEP), steps)
-    full = _room_at(p, x, steps, 0, flow, t_out)
+    full = _room_at(p, x, steps, 0, flow, t_out, duty)
     suggested: datetime | None = None
     if full >= target:
         lo, hi = 0, steps
         while lo < hi:
             mid = (lo + hi + 1) // 2
-            if _room_at(p, x, steps, mid, flow, t_out) >= target:
+            if _room_at(p, x, steps, mid, flow, t_out, duty) >= target:
                 lo = mid
             else:
                 hi = mid - 1
         suggested = arrival if lo == steps else now + GRID_STEP * lo
-    existing = _room_at(p, x, steps, to_step(existing_start), flow, t_out)
+    existing = _room_at(p, x, steps, to_step(existing_start), flow, t_out, duty)
     return {
         "arrival_at": arrival.isoformat(),
         "target": target,
@@ -410,6 +538,8 @@ class ThermalPolicy:
     params: tuple[float, ...]
     state: tuple[float, ...]
     outdoor: float
+    duty: float = 1.0
+    """供热时的期望供热输入（燃烧占比口径下为期望燃烧占比）。"""
 
     def __post_init__(self) -> None:
         if len(self.params) != len(NAMES) or not all(
@@ -420,6 +550,8 @@ class ThermalPolicy:
             raise ValueError("热模型状态无效")
         if not math.isfinite(self.outdoor):
             raise ValueError("热模型室外温度无效")
+        if not 0 <= self.duty <= 1:
+            raise ValueError("热模型期望燃烧占比无效")
 
     def can_coast(self, minutes: float, target: float) -> bool:
         """停供后至下次允许恢复前，每一步都要能守住低目标。"""
@@ -435,16 +567,24 @@ class ThermalPolicy:
         steps = max(1, duration // GRID_STEP)
         while low < high:
             mid = (low + high) // 2
-            if _room_at(self.params, self.state, steps, 0, mid, self.outdoor) >= target:
+            if _room_at(self.params, self.state, steps, 0, mid, self.outdoor, self.duty) >= target:
                 high = mid
             else:
                 low = mid + 1
         return low
 
 
-def heat_now(hvac: str | None, preset: str | None, setpoint: float | None) -> tuple[float, float]:
+def heat_now(hvac: str | None, preset: str | None, setpoint: float | None,
+             duty: dict[str, Any] | None = None, burning: bool | None = None,
+             t_out: float = 0.0) -> tuple[float, float]:
+    """当前供热输入。模型带燃烧占比表时按实际燃烧状态取 1 / 0，状态未知取期望占比。"""
     on = hvac == "heat" and preset in HEAT_PRESETS and setpoint is not None
-    return (1.0, float(setpoint)) if on else (0.0, 0.0)
+    if not on:
+        return 0.0, 0.0
+    if duty is None:
+        return 1.0, float(setpoint)  # type: ignore[arg-type]
+    h = expected_duty(duty, t_out) if burning is None else float(burning)
+    return h, float(setpoint)  # type: ignore[arg-type]
 
 
 def advance(p: Sequence[float], x: Sequence[float], elapsed: timedelta, room: float | None,

@@ -22,6 +22,7 @@ from homeassistant.util import dt as dt_util
 from . import history
 from .const import (
     ANALYSIS_DAYS,
+    BURNER_BURNING_STATES,
     CONF_BURNER,
     CONF_CLIMATE,
     CONF_GAS,
@@ -370,20 +371,31 @@ def _absorb_integral(runtime: FloorHeatingRuntime, decision: TuningDecision) -> 
 # ---------------------------------------------------------------- FR-20 热模型影子预测
 
 THERMAL_DAYS = 14
-THERMAL_PROTOCOL = "origin_v1"
+THERMAL_PROTOCOL = "origin_v2"
+THERMAL_BACKFILL_DAYS = 3
 THERMAL_KEEP = 60
 
 
-def _thermal_fit_test(data: thermal.ThermalData, test_start: int, test_end: int, previous: tuple[float, ...] | None):
-    train = thermal.fit(data, test_start, previous)
-    test = thermal.blind_test(train, data, test_start, test_end) if train else None
-    full = thermal.fit(data, test_end, train.params if train else previous)
-    state = thermal.observe(full.params, full.x0, data) if full else None
-    return train, test, full, state
+def _thermal_days(data: thermal.ThermalData, days: list[tuple[str, int, int]],
+                  previous: tuple[float, ...] | None) -> list[dict[str, Any]]:
+    """按日期顺序逐日盲测，参数逐日接力；碰到边界的全量拟合不接力也不发布。"""
+    out: list[dict[str, Any]] = []
+    for day, ts, te in days:
+        train = thermal.fit(data, ts, previous, prior=previous)
+        test = thermal.blind_test(train, data, ts, te) if train else None
+        full = thermal.fit(data, te, train.params if train else previous, prior=previous or (train.params if train else None))
+        if train is None or test is None or full is None:
+            out.append({"day": day, "skipped": "有效室温数据不足，无法拟合"})
+            continue
+        hits = thermal.bound_hits(full.params) if previous is not None else []
+        if not hits:
+            previous = full.params
+        out.append({"day": day, "train": train, "test": test, "full": None if hits else full, "hits": hits})
+    return out
 
 
 async def _thermal_shadow(runtime: FloorHeatingRuntime, now: datetime) -> None:
-    """用最近 14 天历史拟合，前一天做盲测；结果只记录和展示，不参与控制（FR-20）。"""
+    """用最近 14 天历史拟合，逐日盲测；新口径首次运行时回补最近 3 天（FR-20）。"""
     end = dt_util.start_of_local_day(now)
     test_from = end - timedelta(days=1)
     raw_start = history.raw_history_start(runtime.hass, now) + timedelta(hours=1)
@@ -394,19 +406,24 @@ async def _thermal_shadow(runtime: FloorHeatingRuntime, now: datetime) -> None:
         th["protocol"] = THERMAL_PROTOCOL
         th.pop("ready_notified", None)
         th["readiness"] = thermal.readiness([])
+    day = test_from.date().isoformat()
     if until - end < timedelta(hours=max(thermal.HORIZONS_H)):
-        th["last_test"] = {"day": test_from.date().isoformat(), "skipped": "等待跨日预测的实测数据，06:00 后再评估"}
+        th["last_test"] = {"day": day, "skipped": "等待跨日预测的实测数据，06:00 后再评估"}
         return
     if test_from - start < thermal.MIN_TRAIN_POINTS * thermal.GRID_STEP:
-        th["last_test"] = {"day": test_from.date().isoformat(), "skipped": "训练历史不足 3 天"}
+        th["last_test"] = {"day": day, "skipped": "训练历史不足 3 天"}
         return
-    if any(r.get("day") == test_from.date().isoformat() and r.get("protocol") == THERMAL_PROTOCOL
-           for r in th.get("tests", [])):
+    done = {r.get("day") for r in th.get("tests", []) if r.get("protocol") == THERMAL_PROTOCOL}
+    if day in done:
         return
+    back = 1 if done else THERMAL_BACKFILL_DAYS
+    candidates = [test_from - timedelta(days=k) for k in range(back - 1, -1, -1)]
+    candidates = [d for d in candidates if d.date().isoformat() not in done]
     climate = runtime.entity(CONF_CLIMATE)
     normal, eco = runtime.entity(CONF_SETPOINT_NORMAL), runtime.entity(CONF_SETPOINT_ECO)
+    burner = runtime.entity(CONF_BURNER)
     ids = [c.entity_id for c in runtime.room_configs]
-    ids += [e for e in (runtime.entity(CONF_OUTDOOR), runtime.entity(CONF_ILLUMINANCE), normal, eco) if e]
+    ids += [e for e in (runtime.entity(CONF_OUTDOOR), runtime.entity(CONF_ILLUMINANCE), normal, eco, burner) if e]
     states = await history.async_states(runtime.hass, ids, start, until)
     if climate:
         states.update(await history.async_states(runtime.hass, [climate], start, until, attributes=True))
@@ -416,45 +433,67 @@ async def _thermal_shadow(runtime: FloorHeatingRuntime, now: datetime) -> None:
         _series(states, climate), _preset_series(states, climate),
         _series(states, normal), _series(states, eco),
         _series(states, runtime.entity(CONF_ILLUMINANCE)) or None,
+        burner=_series(states, burner) or None,
+        burning_states=BURNER_BURNING_STATES,
     )
-    day = test_from.date().isoformat()
     if data is None:
         th["last_test"] = {"day": day, "skipped": "室外温度历史缺失"}
         return
-    test_start = bisect_left(data.times, test_from)
-    test_end = bisect_left(data.times, end)
-    if sum(v is not None for v in data.room[:test_start]) < thermal.MIN_TRAIN_POINTS:
-        th["last_test"] = {"day": day, "skipped": "有效训练室温数据不足 3 天"}
-        return
-    covered = sum(v is not None for v in data.room[test_start:test_end]) / max(test_end - test_start, 1)
-    if covered < 0.8:
-        th["last_test"] = {"day": day, "skipped": f"盲测日室温覆盖率 {covered:.0%} < 80%"}
+    plans: list[tuple[str, int, int]] = []
+    skipped: dict[str, str] = {}
+    for d in candidates:
+        key = d.date().isoformat()
+        ts, te = bisect_left(data.times, d), bisect_left(data.times, d + timedelta(days=1))
+        covered = sum(v is not None for v in data.room[ts:te]) / max(te - ts, 1)
+        if sum(v is not None for v in data.room[:ts]) < thermal.MIN_TRAIN_POINTS:
+            skipped[key] = "有效训练室温数据不足 3 天"
+        elif covered < 0.8:
+            skipped[key] = f"盲测日室温覆盖率 {covered:.0%} < 80%"
+        else:
+            plans.append((key, ts, te))
+    if day in skipped:
+        th["last_test"] = {"day": day, "skipped": skipped[day]}
+    if not plans:
         return
     previous = None
     model = th.get("model")
-    if model and (fitted_until := dt_util.parse_datetime(model["range"][1])) and fitted_until <= test_from:
+    if (model and model.get("protocol") == THERMAL_PROTOCOL
+            and (fitted_until := dt_util.parse_datetime(model["range"][1]))
+            and fitted_until <= data.times[plans[0][1]]):
         previous = tuple(float(model["params"][k]) for k in thermal.NAMES)
-    train, test, full, state = await runtime.hass.async_add_executor_job(
-        _thermal_fit_test, data, test_start, test_end, previous
-    )
-    if train is None or test is None or full is None or state is None:
-        th["last_test"] = {"day": day, "skipped": "有效室温数据不足，无法拟合"}
-        return
-    record = {"day": day, "protocol": THERMAL_PROTOCOL, "train": train.as_dict(), **test.as_dict()}
-    tests = [r for r in th.get("tests", []) if r.get("day") != day] + [record]
-    th["tests"] = tests[-THERMAL_KEEP:]
-    th["last_test"] = record
-    th["model"] = {**full.as_dict(), "fitted_at": now.isoformat(),
-                   "range": [data.times[0].isoformat(), end.isoformat()]}
-    th["state"] = {"at": until.isoformat(), "x": [round(v, 4) for v in state]}
-    ready = thermal.readiness([r for r in th["tests"] if r.get("protocol") == THERMAL_PROTOCOL])
-    th["readiness"] = ready
-    h4 = test.horizons[thermal.EVENT_HORIZON_H]
-    message = (f"热模型影子预测 {day} 盲测：4 小时预测 RMSE 模型 {h4['model_rmse']}°C / "
-               f"「室温不变」{h4['persistence_rmse']}°C（{h4['n']} 个起点），停供后回温事件 {len(test.events)} 次；"
-               + ("已达标" if ready["ready"] else "未达标：" + "；".join(ready["reasons"])))
-    runtime._record(now, EVENT_DAILY, message, {"thermal": record, "readiness": ready})
-    if ready["ready"] and not th.get("ready_notified"):
+    results = await runtime.hass.async_add_executor_job(_thermal_days, data, plans, previous)
+    message = ""
+    for res in results:
+        rday = res["day"]
+        if "skipped" in res:
+            if rday == day:
+                th["last_test"] = {"day": rday, "skipped": res["skipped"]}
+            continue
+        train, test, full = res["train"], res["test"], res["full"]
+        record = {"day": rday, "protocol": THERMAL_PROTOCOL, "train": train.as_dict(), **test.as_dict()}
+        if rday != day:
+            record["backfill"] = True
+        if res["hits"]:
+            record["not_published"] = "全量拟合参数 " + "、".join(res["hits"]) + " 碰到边界，保留上一版模型"
+        tests = [r for r in th.get("tests", []) if r.get("day") != rday] + [record]
+        th["tests"] = tests[-THERMAL_KEEP:]
+        th["last_test"] = record
+        if rday == day and full is not None:
+            state = await runtime.hass.async_add_executor_job(thermal.observe, full.params, full.x0, data)
+            th["model"] = {**full.as_dict(), "protocol": THERMAL_PROTOCOL, "fitted_at": now.isoformat(),
+                           "range": [data.times[0].isoformat(), end.isoformat()]}
+            th["state"] = {"at": until.isoformat(), "x": [round(v, 4) for v in state]}
+        ready = thermal.readiness([r for r in th["tests"] if r.get("protocol") == THERMAL_PROTOCOL])
+        th["readiness"] = ready
+        h4 = test.horizons[thermal.EVENT_HORIZON_H]
+        message = (f"热模型影子预测 {rday}{'（回补）' if rday != day else ''} 盲测：4 小时预测 RMSE 模型 "
+                   f"{h4['model_rmse']}°C / 「室温不变」{h4['persistence_rmse']}°C（{h4['n']} 个起点），"
+                   f"停供后回温事件 {len(test.events)} 次；"
+                   + ("已达标" if ready["ready"] else "未达标：" + "；".join(ready["reasons"]))
+                   + (f"；{record['not_published']}" if res["hits"] else ""))
+        runtime._record(now, EVENT_DAILY, message, {"thermal": record, "readiness": ready})
+    ready = th["readiness"]
+    if ready["ready"] and not th.get("ready_notified") and (th.get("last_test") or {}).get("day") == day:
         th["ready_notified"] = now.isoformat()
         runtime._notify_once(
             "thermal", "热模型影子预测已达标",

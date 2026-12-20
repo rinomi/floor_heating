@@ -1110,8 +1110,10 @@ class FloorHeatingRuntime:
                 self.view["thermal"] = None
                 return None
             p = tuple(float(model["params"][k]) for k in thermal.NAMES)
+            duty = model.get("duty")
             heat = thermal.heat_now(boiler.hvac_mode if not boiler.stopped else None,
-                                    str(boiler.preset) if boiler.preset else None, boiler.setpoint_readback)
+                                    str(boiler.preset) if boiler.preset else None, boiler.setpoint_readback,
+                                    duty, boiler.burner_burning, t_out)
             lux_state = self._state(CONF_ILLUMINANCE)
             lux = to_float(lux_state.state) if lux_state else None
             state = th.get("state") or {}
@@ -1124,7 +1126,7 @@ class FloorHeatingRuntime:
                 if steps:
                     x = thermal.advance(p, x, thermal.GRID_STEP * steps, room, heat, t_out, lux)
                     at += thermal.GRID_STEP * steps
-            policy = thermal.ThermalPolicy(p, x, t_out)
+            policy = thermal.ThermalPolicy(p, x, t_out, thermal.expected_duty(duty, t_out))
             candidate = run_cycle(inputs, self.control, self.params, self.schedule, self.param_version, policy)
             th["state"] = {"at": at.isoformat(), "x": [round(v, 4) for v in x]}
             self.view["thermal"] = {
