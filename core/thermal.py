@@ -19,7 +19,7 @@ from __future__ import annotations
 import math
 import random
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -66,6 +66,8 @@ class ThermalData:
     """供热需求标志（0/1），用于回温事件判定和预测；缺省等于 heat。"""
     burner: bool = False
     """heat 是否为燃烧占比。"""
+    imputed: list[bool] | None = None
+    """燃烧状态未知、按期望占比补齐的格；拟合和盲测按训练段占比表重新补齐。"""
 
     def __post_init__(self) -> None:
         if self.demand is None:
@@ -144,6 +146,11 @@ def _burn_fraction(series: Sequence, points: Sequence[datetime], states: Sequenc
     return out
 
 
+def _known_duty(data: ThermalData) -> list[float | None]:
+    imputed = data.imputed or [False] * len(data.heat)
+    return [None if m else v for v, m in zip(data.heat, imputed)]
+
+
 def _duty_table(demand: Sequence[float], duty: Sequence[float | None], t_out: Sequence[float],
                 end: int) -> dict[str, Any] | None:
     bins: dict[int, list[float]] = {}
@@ -160,10 +167,19 @@ def _duty_table(demand: Sequence[float], duty: Sequence[float | None], t_out: Se
 
 
 def duty_table(data: ThermalData, end: int | None = None) -> dict[str, Any] | None:
-    """[0, end) 内需求开启时按室外温度分档的平均燃烧占比；供热输入不是燃烧占比时为 None。"""
+    """[0, end) 内需求开启时按室外温度分档的平均燃烧占比（不含补齐格）；供热输入不是燃烧占比时为 None。"""
     if not data.burner:
         return None
-    return _duty_table(data.demand, data.heat, data.t_out, len(data.heat) if end is None else end)  # type: ignore[arg-type]
+    return _duty_table(data.demand, _known_duty(data), data.t_out, len(data.heat) if end is None else end)  # type: ignore[arg-type]
+
+
+def with_duty(data: ThermalData, table: dict[str, Any] | None) -> ThermalData:
+    """按给定占比表重新补齐燃烧状态未知的格，避免盲测用到训练段之后的燃烧数据。"""
+    if not data.burner or not data.imputed or not any(data.imputed):
+        return data
+    heat = [expected_duty(table, to) if m and on else h
+            for h, m, on, to in zip(data.heat, data.imputed, data.demand, data.t_out)]  # type: ignore[arg-type]
+    return replace(data, heat=heat)
 
 
 def expected_duty(table: dict[str, Any] | None, t_out: float) -> float:
@@ -188,7 +204,8 @@ def build_data(
 ) -> ThermalData | None:
     """把状态变化序列整理成 5 分钟网格；缺少室外温度时返回 None。
 
-    有燃烧状态历史时，供热输入取燃烧占比；燃烧状态未知的格按同室外温度档的期望占比补齐（需求关闭时为 0）。
+    有燃烧状态历史时，供热输入取燃烧占比；燃烧状态未知的格先按全段同室外温度档的期望占比补齐（需求关闭时为 0），
+    拟合和盲测再按各自训练段的占比表重新补齐。
     """
     points = grid(start, end)
     if not points:
@@ -233,10 +250,12 @@ def build_data(
         table = _duty_table(dm, d, t_out_f, len(d))
         heat = [v if v is not None else (expected_duty(table, to) if on else 0.0)
                 for v, on, to in zip(d, dm, t_out_f)]
+        imputed = [v is None for v in d]
     else:
         heat = demand[first:]
+        imputed = None
     return ThermalData(points[first:], room[first:], heat, setpoint[first:], t_out_f, sol[first:],
-                       demand[first:], use_burner)
+                       demand[first:], use_burner, imputed)
 
 
 # ---------------------------------------------------------------- 模型
@@ -332,6 +351,8 @@ def fit(
         return None
     ys = [data.room[i] for i in idx]
     log_prior = [math.log(max(v, PARAM_MIN)) for v in prior] if prior else None
+    table = duty_table(data, n)
+    data = with_duty(data, table)
 
     def residuals(q: list[float]) -> list[float]:
         p, x0 = _decode(q, tr0)
@@ -389,7 +410,7 @@ def fit(
     assert best is not None
     p, x0 = _decode(best[1], tr0)
     fit_r = residuals(best[1])[:len(idx)]
-    return FitResult(p, x0, math.sqrt(sum(v * v for v in fit_r) / len(idx)), len(idx), duty_table(data, n))
+    return FitResult(p, x0, math.sqrt(sum(v * v for v in fit_r) / len(idx)), len(idx), table)
 
 
 def bound_hits(params: Sequence[float]) -> list[str]:
@@ -406,8 +427,9 @@ def _rmse(errors: Sequence[float]) -> float | None:
 
 def blind_test(fit_result: FitResult, data: ThermalData, test_start: int, test_end: int | None = None) -> BlindTest:
     """只在测试日取起点，跨日实测仅作评分；保持起点供暖需求、设定和室外温度，不计日照。
-    燃烧占比口径下，需求开启时按训练段同室外温度档的期望燃烧占比预测，不读取未来实际燃烧。"""
+    回温事件按供热需求识别，不按燃烧启停识别。燃烧占比口径下，需求开启时按训练段同室外温度档的期望燃烧占比预测，不读取未来实际燃烧。"""
     p = fit_result.params
+    data = with_duty(data, fit_result.duty)
     x = observe(p, fit_result.x0, data, test_start)
     n = len(data.heat)
     demand = data.demand or data.heat

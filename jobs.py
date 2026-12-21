@@ -408,7 +408,9 @@ async def _thermal_shadow(runtime: FloorHeatingRuntime, now: datetime) -> None:
         th["readiness"] = thermal.readiness([])
     day = test_from.date().isoformat()
     if until - end < timedelta(hours=max(thermal.HORIZONS_H)):
-        th["last_test"] = {"day": day, "skipped": "等待跨日预测的实测数据，06:00 后再评估"}
+        # 尚无可评分日期不算分析失败，保留最近一次有效盲测，避免误关热模型调控
+        if (th.get("last_test") or {}).get("protocol") != THERMAL_PROTOCOL:
+            th["last_test"] = {"day": day, "skipped": "等待跨日预测的实测数据，06:00 后再评估"}
         return
     if test_from - start < thermal.MIN_TRAIN_POINTS * thermal.GRID_STEP:
         th["last_test"] = {"day": day, "skipped": "训练历史不足 3 天"}
@@ -479,7 +481,8 @@ async def _thermal_shadow(runtime: FloorHeatingRuntime, now: datetime) -> None:
         th["tests"] = tests[-THERMAL_KEEP:]
         th["last_test"] = record
         if rday == day and full is not None:
-            state = await runtime.hass.async_add_executor_job(thermal.observe, full.params, full.x0, data)
+            state = await runtime.hass.async_add_executor_job(
+                thermal.observe, full.params, full.x0, thermal.with_duty(data, full.duty))
             th["model"] = {**full.as_dict(), "protocol": THERMAL_PROTOCOL, "fitted_at": now.isoformat(),
                            "range": [data.times[0].isoformat(), end.isoformat()]}
             th["state"] = {"at": until.isoformat(), "x": [round(v, 4) for v in state]}
