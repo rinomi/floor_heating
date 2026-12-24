@@ -1113,9 +1113,9 @@ class FloorHeatingRuntime:
             duty = model.get("duty")
             heat = thermal.heat_now(boiler.hvac_mode if not boiler.stopped else None,
                                     str(boiler.preset) if boiler.preset else None, boiler.setpoint_readback,
-                                    duty, boiler.burner_burning, t_out)
-            lux_state = self._state(CONF_ILLUMINANCE)
-            lux = to_float(lux_state.state) if lux_state else None
+                                    duty, boiler.burner_burning)
+            weather = self._state(CONF_WEATHER)
+            cloud = to_float(weather.attributes.get("cloud_coverage")) if weather else None
             state = th.get("state") or {}
             at = dt_util.parse_datetime(state["at"]) if state.get("at") else None
             if at is None or not timedelta(0) <= now - at <= timedelta(hours=2) or len(state.get("x") or []) != 3:
@@ -1124,9 +1124,9 @@ class FloorHeatingRuntime:
                 x = tuple(state["x"])
                 steps = int((now - at) / thermal.GRID_STEP)
                 if steps:
-                    x = thermal.advance(p, x, thermal.GRID_STEP * steps, room, heat, t_out, lux)
+                    x = thermal.advance(p, x, at, thermal.GRID_STEP * steps, room, heat, t_out, cloud)
                     at += thermal.GRID_STEP * steps
-            policy = thermal.ThermalPolicy(p, x, t_out, thermal.expected_duty(duty, t_out))
+            policy = thermal.ThermalPolicy(p, x, t_out, thermal.expected_duty(duty, inputs.base_preset), now, cloud)
             candidate = run_cycle(inputs, self.control, self.params, self.schedule, self.param_version, policy)
             th["state"] = {"at": at.isoformat(), "x": [round(v, 4) for v in x]}
             self.view["thermal"] = {

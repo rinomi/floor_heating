@@ -34,6 +34,7 @@ from .const import (
     CONF_RETURN_PIPE,
     CONF_SETPOINT_ECO,
     CONF_SETPOINT_NORMAL,
+    CONF_WEATHER,
     CONF_WINDOW,
     RINNAI_PRESETS,
     DOMAIN,
@@ -371,8 +372,8 @@ def _absorb_integral(runtime: FloorHeatingRuntime, decision: TuningDecision) -> 
 # ---------------------------------------------------------------- FR-20 热模型影子预测
 
 THERMAL_DAYS = 14
-THERMAL_PROTOCOL = "origin_v2"
-THERMAL_BACKFILL_DAYS = 3
+THERMAL_PROTOCOL = "origin_v3"
+THERMAL_BACKFILL_DAYS = 7
 THERMAL_KEEP = 60
 
 
@@ -395,7 +396,7 @@ def _thermal_days(data: thermal.ThermalData, days: list[tuple[str, int, int]],
 
 
 async def _thermal_shadow(runtime: FloorHeatingRuntime, now: datetime) -> None:
-    """用最近 14 天历史拟合，逐日盲测；新口径首次运行时回补最近 3 天（FR-20）。"""
+    """用最近 14 天历史拟合，逐日盲测；新口径首次运行时回补最近 7 天中训练数据足够的日期（FR-20）。"""
     end = dt_util.start_of_local_day(now)
     test_from = end - timedelta(days=1)
     raw_start = history.raw_history_start(runtime.hass, now) + timedelta(hours=1)
@@ -425,16 +426,17 @@ async def _thermal_shadow(runtime: FloorHeatingRuntime, now: datetime) -> None:
     normal, eco = runtime.entity(CONF_SETPOINT_NORMAL), runtime.entity(CONF_SETPOINT_ECO)
     burner = runtime.entity(CONF_BURNER)
     ids = [c.entity_id for c in runtime.room_configs]
-    ids += [e for e in (runtime.entity(CONF_OUTDOOR), runtime.entity(CONF_ILLUMINANCE), normal, eco, burner) if e]
+    ids += [e for e in (runtime.entity(CONF_OUTDOOR), normal, eco, burner) if e]
     states = await history.async_states(runtime.hass, ids, start, until)
-    if climate:
-        states.update(await history.async_states(runtime.hass, [climate], start, until, attributes=True))
+    weather = runtime.entity(CONF_WEATHER)
+    if with_attributes := [e for e in (climate, weather) if e]:
+        states.update(await history.async_states(runtime.hass, with_attributes, start, until, attributes=True))
     data = thermal.build_data(
         start, until, _room_series(runtime, states),
         _series(states, runtime.entity(CONF_OUTDOOR)),
         _series(states, climate), _preset_series(states, climate),
         _series(states, normal), _series(states, eco),
-        _series(states, runtime.entity(CONF_ILLUMINANCE)) or None,
+        _series(states, weather, "cloud_coverage") or None,
         burner=_series(states, burner) or None,
         burning_states=BURNER_BURNING_STATES,
     )

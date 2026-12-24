@@ -285,7 +285,7 @@ def run_cycle(
             if inputs.boiler_heating:
                 existing = min(existing, now)
             details = shadow_plan(policy.params, policy.state, now, arrival, goal, params["flow_max"], t_eff, existing,
-                                  policy.duty)
+                                  policy.duty, policy.cloud)
             start = datetime.fromisoformat(details["model_start_at"]) if details["model_start_at"] else None
             held = (state.model_preheat and state.preheat_at == arrival
                     and state.preheat_for == mode and state.last_target == goal)
