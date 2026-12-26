@@ -3,37 +3,33 @@
     "step": {
       "user": {
         "title": "Floor heating boiler control",
-        "description": "The integration only writes to the boiler after initial calibration passes (FR-17), with the Heating season switch on and Pause automatic control off; until calibration passes it only observes.\n\n**3 required fields**: boiler heating climate, normal-mode setpoint readback and outdoor temperature. Everything else is optional; see the help text under each field.\n\nHeating season, Pause automatic control, Home today, Away today and Daily analysis & auto-tuning are created by this integration as switch entities (`switch.floor_heating_*`); no helpers are needed.",
+        "description": "Pure thermal-model control (2-state grey-box RC model + mild disturbance observer + 12 h hourly weather forecast + receding-horizon Mini-MPC). The integration writes to the boiler only after the initial thermal model is fitted (≥3 days history), Heating season is on, and Pause automatic control is off.\n\n**3 required fields**: boiler heating climate, normal-mode setpoint readback, and outdoor temperature. Everything else is optional.\n\nHeating season, Pause automatic control, Home today, Away today, and Daily auto-update model are created as switch entities (`switch.floor_heating_*`).",
         "data": {
           "climate_entity": "Boiler heating climate (required)",
           "setpoint_normal_entity": "Normal-mode flow setpoint readback (required)",
           "outdoor_entity": "Outdoor temperature (required)",
           "workday_entity": "Workday (optional, recommended)",
           "weather_entity": "Weather forecast (optional, recommended)",
-          "setpoint_eco_entity": "Eco-mode flow setpoint readback (optional)",
-          "burner_entity": "Burner state (optional)",
+          "burner_entity": "Burner state (optional, recommended)",
           "gas_entity": "Gas meter total (optional)",
           "window_entity": "Window/door state (optional)",
-          "illuminance_entity": "Balcony illuminance (optional)",
           "return_pipe_entity": "Return pipe temperature (optional, logged only)"
         },
         "data_description": {
-          "climate_entity": "The boiler's heating climate entity. The integration only switches heating on/off and sets the flow temperature on it; hot water and other devices are never touched.",
-          "setpoint_normal_entity": "Flow setpoint reported by the boiler in normal mode (°C). Used to confirm every write instead of relying on optimistic climate updates; without it writes cannot be confirmed.",
-          "outdoor_entity": "Outdoor temperature (°C), main input of the weather-compensation curve. Regular control pauses when it is unavailable or stale.",
-          "workday_entity": "Decides whether daytime on workdays uses the lower Away target. Recommended: 'Today is a workday' from the China Workday integration (handles statutory holidays and adjusted working days). Empty: Away is never used.",
-          "weather_entity": "Weather entity with hourly forecast. The average of the current outdoor temperature and the next 2 hours of forecast is used, so the system reacts ahead of both cold spells and warming; the thermal model also uses its cloud coverage to detect clear mornings. Empty: current outdoor temperature only, and the thermal model ignores sunshine.",
-          "setpoint_eco_entity": "Flow setpoint readback while the boiler is in the Eco preset (°C). Empty: writes cannot be confirmed in Eco preset. Can be left empty if you always use normal mode.",
-          "burner_entity": "Burner state. Writes stop when it reports a fault; Burning feeds the daily ignition statistics and the pre-stop burn guard (X-31 / X-32). Empty: control unaffected, but boiler faults are not detected and the burn guard is off.",
-          "gas_entity": "Cumulative gas meter reading (m³, includes hot water). Used for energy and degree-day statistics in analysis and reports. Empty: control unaffected.",
-          "window_entity": "Window/door sensor (on = open). While open, integral correction is frozen for 30 minutes so ventilation is not mistaken for insufficient heating. Empty: openings are inferred from fast 10-minute drops/rises of each room sensor.",
-          "illuminance_entity": "Illuminance sensor (lx). Sustained daytime brightness marks 'possible sunlight' for daily analysis only; does not affect real-time control.",
+          "climate_entity": "The boiler's heating climate entity. Only heating on/off, Normal/Outdoor preset, and flow temperature are controlled; hot water is never touched.",
+          "setpoint_normal_entity": "Flow setpoint reported by the boiler in Normal mode (°C). Used to confirm every write instead of optimistic climate updates.",
+          "outdoor_entity": "Live outdoor temperature (°C), core input of the thermal model. Regular control pauses when unavailable, out of range, or stale.",
+          "workday_entity": "Decides whether daytime on workdays uses the lower Away target. Recommended: China Workday integration. Empty: Away is never used.",
+          "weather_entity": "Weather entity with hourly forecast. Supplies 12 h hourly outdoor temperature and cloud coverage for cold snaps, warming, and sunny mornings. Empty: holds current outdoor temp with no sunshine.",
+          "burner_entity": "Burner state. Stops writes on fault; Burning feeds precise burn-duty tracking for the thermal model, ignition stats, and pre-stop burn guard (X-31 / X-32).",
+          "gas_entity": "Cumulative gas meter reading (m³, includes hot water). Used for daily summaries and reports.",
+          "window_entity": "Window/door sensor (on = open). Freezes disturbance observer updates while open so ventilation is not mistaken for cold weather. Empty: inferred from fast 10-min room temp jumps.",
           "return_pipe_entity": "Thermometer on the return pipe (°C). Logged in reports for observation only."
         }
       },
       "rooms": {
         "title": "Room temperature sensors",
-        "description": "Choose sensors placed away from heat sources such as gas stoves, TVs, heaters and direct sunlight; the integration does not detect local heat sources. Weights and roles can be changed later in options.",
+        "description": "Choose sensors placed away from heat sources such as gas stoves, TVs, heaters, and direct sunlight; the integration does not detect local heat sources. Weights and roles can be changed later in options.",
         "data": {
           "sensors": "Room temperature sensors"
         }
@@ -47,7 +43,6 @@
       "no_control_sensor": "At least one control sensor with weight > 0 is required",
       "invalid_params": "Invalid parameters: {details}",
       "climate_locked": "The controlled climate cannot be changed; add a new entry instead",
-      "invalid_period": "Start must be before end",
       "service_not_found": "Notify service not found",
       "duplicate": "Sensor already added"
     },
@@ -61,8 +56,8 @@
         "title": "Options",
         "menu_options": {
           "limits": "Flow limits",
-          "control": "Control parameters",
-          "advanced": "Advanced thresholds (usually unchanged)",
+          "control": "Control & rate limits",
+          "advanced": "Protection & stop thresholds",
           "sensors": "Room sensors",
           "entities": "Entities",
           "notify": "Notifications"
@@ -70,110 +65,58 @@
       },
       "limits": {
         "title": "Flow limits",
-        "description": "Flow limits are hard safety bounds: no automatic write (including the 45 °C fallback) goes outside them; out-of-range advice is rejected. {details}",
+        "description": "Hard safety bounds: no automatic write (including the 45 °C fallback) goes outside them; out-of-range advice is rejected. {details}",
         "data": {
           "flow_min": "P-08 Flow minimum (°C)",
           "flow_max": "P-09 Flow maximum (°C)"
         },
         "data_description": {
-          "flow_min": "Lowest flow temperature automatic control may set; at least 45 °C and no higher than the maximum. Above 45 °C disables the fallback.",
+          "flow_min": "Lowest flow temperature automatic control may set; at least 45 °C and no higher than the maximum. Above 45 °C disables the FR-09 fallback.",
           "flow_max": "Highest flow temperature automatic control may set, i.e. the floor-heating safety ceiling."
         }
       },
       "control": {
-        "title": "Control parameters",
-        "description": "Initial calibration may set P-04. After takeover, daily analysis may automatically adjust P-04 / P-05 / P-10 (one step per day, within a cumulative limit from the last manual or calibrated value); your manual change becomes the new baseline. Change other values with care, preferably based on the analysis or report. {details}",
+        "title": "Control & rate limits",
+        "description": "Normal preset is fixed for heating; the thermal model updates daily at 06:30 behind three safety guardrails. Configure comfort tolerances, sensor checks, and Rinnai write limits here. {details}",
         "data": {
-          "base_preset": "Everyday base preset",
-          "eco_stage_enabled": "Switch to Energy Saving before stopping on comfort overheat",
           "outdoor_stop_enabled": "Stop heating via Outdoor preset",
-          "curve_base": "P-04 Flow at 20 °C outdoor (°C)",
-          "curve_slope": "P-05 Flow increase per 1 °C outdoor drop (°C/°C)",
-          "ki": "P-06 Integral gain (°C/(°C·h))",
-          "integral_limit": "P-07 Integral limit (°C)",
-          "heatup_rate": "P-10 Heat-up rate (°C/h)",
           "comfort_tolerance": "P-11 Arrival tolerance and overheat restart offset (°C)",
           "arrival_grace": "P-12 Full-target grace period (min)",
           "sensor_stale_hours": "P-13 Room reading unchanged → suspect (h)",
-          "target_change_notice": "P-14 Cumulative target change notice (°C)",
           "rinnai_min_write_interval": "P-15 Minimum interval between Rinnai writes (min)",
           "rinnai_max_writes_per_day": "P-16 Max Rinnai writes per rolling 24 h"
         },
         "data_description": {
-          "base_preset": "Preset the boiler keeps while heating normally; manual changes to another preset are reverted (except during the eco stage). Choose Energy Saving for an A/B comparison; daily analysis reports ignitions and burn time per preset.",
-          "eco_stage_enabled": "Only when the base preset is Normal: on comfort overheat at confirmed minimum flow, switch to Energy Saving first; stop only if overheat persists X-15 longer there. Return to the base preset at target − P-11. Off = stop directly (legacy).",
-          "outdoor_stop_enabled": "Stop by switching the Rinnai to its Outdoor (frost-protection) preset and resume by switching back to the base preset. Off = turn heating off (legacy). A boiler that is already off is left off.",
-          "curve_base": "[calibration; auto-tuned, ±3°C cap] Base of the weather-compensation curve; shifts flow equally at all outdoor temperatures. Adjust with care.",
-          "curve_slope": "[auto-tuned, ±0.3 cap, needs wide outdoor range] Curve slope; raise if it gets too cold as weather gets colder. Adjust with care.",
-          "ki": "How fast the integral correction raises/lowers flow when room temperature stays off target.",
-          "integral_limit": "Maximum degrees the integral correction may add or subtract.",
-          "heatup_rate": "[auto-tuned, ±0.2 cap] Estimated heat-up rate for preheating; smaller starts preheating earlier (more comfort), larger later (saves energy).",
-          "comfort_tolerance": "Allowed shortfall at the target time and the restart offset after comfort overheating. Also affects preheat planning; default 0.5 °C.",
-          "arrival_grace": "Time after the target time to reach the full target; also affects preheat planning. Default 60 minutes; actual achievement is not guaranteed.",
-          "sensor_stale_hours": "A room sensor whose reading does not change for this long is masked and reported.",
-          "target_change_notice": "Extra notice that curve parameters may need review when targets drift by more than this.",
-          "rinnai_min_write_interval": "Account protection: minimum time between any two boiler writes; not below 20 min.",
+          "outdoor_stop_enabled": "Stop by switching to Outdoor (frost-protection) preset and resume to Normal preset. Off = turn heating off.",
+          "comfort_tolerance": "Allowed shortfall at arrival and restart offset after comfort overheating; default 0.5 °C.",
+          "arrival_grace": "Grace period after target time to reach full target; default 60 min.",
+          "sensor_stale_hours": "Room sensor reading unchanged for this long is masked and reported.",
+          "rinnai_min_write_interval": "Account protection: minimum interval between any two boiler writes; not below 20 min.",
           "rinnai_max_writes_per_day": "Account protection: maximum boiler writes per rolling 24 h; not above 24."
         }
       },
       "advanced": {
-        "title": "Advanced thresholds",
-        "description": "Tunable thresholds (X-xx) for detection, alerts and statistics; never changed automatically. Usually keep defaults; change with care, preferably based on the analysis or report. {details}",
+        "title": "Protection & stop thresholds",
+        "description": "Thresholds for window freeze, low-mode stop hysteresis, and boiler protection; never changed automatically. Usually keep defaults. {details}",
         "data": {
-          "target_shift_coef": "X-01 target shift coef (°C/°C)",
-          "window_drop_c": "X-02 window open/close 10-min change (°C)",
-          "window_freeze_min": "X-03 window freeze min (min)",
-          "demand_stop_offset": "X-04 demand stop offset (°C)",
-          "preheat_lookahead_h": "X-05 preheat lookahead h (h)",
-          "input_stale_min": "X-06 input stale min (min)",
-          "min_on_min": "X-07 min on min (min)",
-          "min_off_min": "X-08 min off min (min)",
-          "flow_deadband": "X-09 flow deadband (°C)",
-          "advice_timeout_min": "X-10 advice timeout min (min)",
-          "feedback_timeout_min": "X-11 feedback timeout min (min)",
-          "max_consecutive_failures": "X-12 max consecutive failures (次)",
-          "limit_low_minutes": "X-13 confirmed minimum-flow duration (min)",
-          "limit_overshoot_c": "X-14 limit overshoot c (°C)",
-          "limit_overshoot_minutes": "X-15 sustained overheating duration (min)",
-          "limit_high_minutes": "X-16 limit high minutes (min)",
-          "degree_day_base": "X-17 degree day base (°C)",
-          "cooling_k_default": "X-18 cooling k default (1/h)",
-          "heatup_ref_delta": "X-19 heatup ref delta (°C)",
-          "bright_lux": "X-24 bright lux (lx)",
-          "bright_min_minutes": "X-25 bright min minutes (min)",
-          "weather_min_c": "X-28 weather min c (°C)",
-          "weather_max_c": "X-29 weather max c (°C)",
-          "short_cycle_minutes": "X-30 short cycle minutes (min)",
+          "window_drop_c": "X-02 Window open/close 10-min change (°C)",
+          "window_freeze_min": "X-03 Window freeze duration (min)",
+          "demand_stop_offset": "X-04 Away/sleep stop offset (°C)",
+          "min_on_min": "X-07 Minimum heat-demand on time (min)",
+          "min_off_min": "X-08 Minimum heat-demand off time (min)",
+          "flow_deadband": "X-09 Flow setpoint deadband (°C)",
           "burn_guard_minutes": "X-31 Minimum burn before stopping (0 = off) (min)",
-          "burn_guard_max_delay": "X-32 Burn guard maximum stop delay (min)"
+          "burn_guard_max_delay": "X-32 Burn guard max stop delay (min)"
         },
         "data_description": {
-          "target_shift_coef": "Extra flow per 1 °C of target above 20 °C, so target changes act immediately.",
-          "window_drop_c": "Drop (or rise) of any control sensor within 10 min above this means window open (or closed); integral is frozen.",
-          "window_freeze_min": "How long the integral stays frozen after a window event.",
+          "window_drop_c": "10-min drop (or rise) of any control sensor above this freezes disturbance observer updates.",
+          "window_freeze_min": "How long disturbance observer updates remain frozen after a window event.",
           "demand_stop_offset": "In away/sleep, stop heat demand when room exceeds target by this; resume at target.",
-          "preheat_lookahead_h": "How far ahead the schedule is checked for preheating.",
-          "input_stale_min": "Required inputs older than this pause regular control and alert; stale setpoint readback does not count towards overheat-stop evidence.",
           "min_on_min": "Minimum time heat demand stays on.",
           "min_off_min": "Minimum time heat demand stays off.",
-          "flow_deadband": "Skip writes when advised flow differs from the current setpoint by less than this.",
-          "advice_timeout_min": "Advice older than this is discarded.",
-          "feedback_timeout_min": "Maximum wait for boiler readback after a write.",
-          "max_consecutive_failures": "Pause automatic writes after this many consecutive failures.",
-          "limit_low_minutes": "Duration of confirmed minimum flow for the overshoot alert and comfort-overheat stop decision.",
-          "limit_overshoot_c": "Overshoot alert threshold only; the comfort-overheat stop threshold remains target + 0.5 °C.",
-          "limit_overshoot_minutes": "Sustained high-room duration for the overshoot alert and comfort-overheat stop decision.",
-          "limit_high_minutes": "Flow at maximum for this long and still short → capacity alert.",
-          "degree_day_base": "Base temperature for degree days.",
-          "cooling_k_default": "Fallback cooling coefficient until one is estimated from history.",
-          "heatup_ref_delta": "Indoor-outdoor difference that P-10 refers to.",
-          "bright_lux": "Illuminance counted as bright (possible sun), analysis only.",
-          "bright_min_minutes": "Bright must last this long to be marked.",
-          "weather_min_c": "Outdoor below this is treated as invalid input: regulation pauses and an alert is raised (FR-09 fallback may apply).",
-          "weather_max_c": "Outdoor above this is treated as invalid input: regulation pauses and an alert is raised (FR-09 fallback may apply).",
-          "short_cycle_minutes": "Burn shorter than this counts as a short cycle; 0 = not counted.",
-          "burn_guard_minutes": "When heating should stop while the burner is firing for space heating and the current burn is shorter than this, the stop is postponed so the burn completes. Not applied to hot water, standby or unknown states. Needs the burner-state entity.",
-          "burn_guard_max_delay": "Maximum wait from the first postponement; the stop then proceeds. If the burn ends earlier the stop happens immediately."
+          "flow_deadband": "Skip writes when advised flow differs from current setpoint by less than this.",
+          "burn_guard_minutes": "Postpone stop if boiler is currently burning for heating for less than this duration.",
+          "burn_guard_max_delay": "Maximum wait from the first postponement before stopping anyway."
         }
       },
       "entities": {
@@ -184,27 +127,23 @@
           "outdoor_entity": "Outdoor temperature (required)",
           "workday_entity": "Workday (optional, recommended)",
           "weather_entity": "Weather forecast (optional, recommended)",
-          "setpoint_eco_entity": "Eco-mode flow setpoint readback (optional)",
-          "burner_entity": "Burner state (optional)",
+          "burner_entity": "Burner state (optional, recommended)",
           "gas_entity": "Gas meter total (optional)",
           "window_entity": "Window/door state (optional)",
-          "illuminance_entity": "Balcony illuminance (optional)",
           "return_pipe_entity": "Return pipe temperature (optional, logged only)"
         },
         "data_description": {
-          "climate_entity": "The boiler's heating climate entity. The integration only switches heating on/off and sets the flow temperature on it; hot water and other devices are never touched.",
-          "setpoint_normal_entity": "Flow setpoint reported by the boiler in normal mode (°C). Used to confirm every write instead of relying on optimistic climate updates; without it writes cannot be confirmed.",
-          "outdoor_entity": "Outdoor temperature (°C), main input of the weather-compensation curve. Regular control pauses when it is unavailable or stale.",
-          "workday_entity": "Decides whether daytime on workdays uses the lower Away target. Recommended: 'Today is a workday' from the China Workday integration (handles statutory holidays and adjusted working days). Empty: Away is never used.",
-          "weather_entity": "Weather entity with hourly forecast. The average of the current outdoor temperature and the next 2 hours of forecast is used, so the system reacts ahead of both cold spells and warming; the thermal model also uses its cloud coverage to detect clear mornings. Empty: current outdoor temperature only, and the thermal model ignores sunshine.",
-          "setpoint_eco_entity": "Flow setpoint readback while the boiler is in the Eco preset (°C). Empty: writes cannot be confirmed in Eco preset. Can be left empty if you always use normal mode.",
-          "burner_entity": "Burner state. Writes stop when it reports a fault; Burning feeds the daily ignition statistics and the pre-stop burn guard (X-31 / X-32). Empty: control unaffected, but boiler faults are not detected and the burn guard is off.",
-          "gas_entity": "Cumulative gas meter reading (m³, includes hot water). Used for energy and degree-day statistics in analysis and reports. Empty: control unaffected.",
-          "window_entity": "Window/door sensor (on = open). While open, integral correction is frozen for 30 minutes so ventilation is not mistaken for insufficient heating. Empty: openings are inferred from fast 10-minute drops/rises of each room sensor.",
-          "illuminance_entity": "Illuminance sensor (lx). Sustained daytime brightness marks 'possible sunlight' for daily analysis only; does not affect real-time control.",
+          "climate_entity": "The boiler's heating climate entity. Only heating on/off, Normal/Outdoor preset, and flow temperature are controlled; hot water is never touched.",
+          "setpoint_normal_entity": "Flow setpoint reported by the boiler in Normal mode (°C). Used to confirm every write instead of optimistic climate updates.",
+          "outdoor_entity": "Live outdoor temperature (°C), core input of the thermal model. Regular control pauses when unavailable, out of range, or stale.",
+          "workday_entity": "Decides whether daytime on workdays uses the lower Away target. Recommended: China Workday integration. Empty: Away is never used.",
+          "weather_entity": "Weather entity with hourly forecast. Supplies 12 h hourly outdoor temperature and cloud coverage for cold snaps, warming, and sunny mornings. Empty: holds current outdoor temp with no sunshine.",
+          "burner_entity": "Burner state. Stops writes on fault; Burning feeds precise burn-duty tracking for the thermal model, ignition stats, and pre-stop burn guard (X-31 / X-32).",
+          "gas_entity": "Cumulative gas meter reading (m³, includes hot water). Used for daily summaries and reports.",
+          "window_entity": "Window/door sensor (on = open). Freezes disturbance observer updates while open so ventilation is not mistaken for cold weather. Empty: inferred from fast 10-min room temp jumps.",
           "return_pipe_entity": "Thermometer on the return pipe (°C). Logged in reports for observation only."
         },
-        "description": "The 3 required fields are needed for control; the rest are optional and only enable extra features (see help text under each field)."
+        "description": "The 3 required fields are needed for control; the rest are optional."
       },
       "notify": {
         "title": "Notifications",
@@ -227,7 +166,7 @@
       },
       "sensor_add": {
         "title": "Add sensor",
-        "description": "Place control sensors away from heat sources such as gas stoves, TVs, heaters and direct sunlight; the integration does not detect local heat sources. Use the 'monitor' role for spots clearly affected by heat (e.g. balcony, kitchen).",
+        "description": "Place control sensors away from heat sources such as gas stoves, TVs, heaters, and direct sunlight; the integration does not detect local heat sources. Use 'monitor' for spots clearly affected by heat.",
         "data": {
           "entity_id": "Temperature sensor",
           "name": "Name",
@@ -238,7 +177,7 @@
           "entity_id": "Temperature sensor (°C).",
           "name": "Name shown in notifications and reports.",
           "weight": "Weighted-average weight; normalised over valid sensors; 0 = excluded.",
-          "role": "'Control' joins the weighted room temperature and window detection; 'Monitor only' is just recorded."
+          "role": "'Control' joins weighted room temperature and window detection; 'Monitor only' is just recorded."
         }
       },
       "sensor_pick": {
@@ -249,7 +188,7 @@
       },
       "sensor_edit": {
         "title": "Edit sensor",
-        "description": "{entity_id}\n\nPlace control sensors away from heat sources such as gas stoves, TVs, heaters and direct sunlight; the integration does not detect local heat sources. Use the 'monitor' role for spots clearly affected by heat (e.g. balcony, kitchen).",
+        "description": "{entity_id}\n\nPlace control sensors away from heat sources such as gas stoves, TVs, heaters, and direct sunlight; the integration does not detect local heat sources. Use 'monitor' for spots clearly affected by heat.",
         "data": {
           "entity_id": "Temperature sensor",
           "name": "Name",
@@ -259,7 +198,7 @@
         "data_description": {
           "name": "Name shown in notifications and reports.",
           "weight": "Weighted-average weight; normalised over valid sensors; 0 = excluded.",
-          "role": "'Control' joins the weighted room temperature and window detection; 'Monitor only' is just recorded."
+          "role": "'Control' joins weighted room temperature and window detection; 'Monitor only' is just recorded."
         }
       },
       "sensor_remove": {
@@ -289,8 +228,7 @@
           "season_off": "Heating season off",
           "recovering": "Recovering",
           "manual": "Automatic control paused",
-          "waiting_config": "Waiting for configuration / calibration",
-          "observing": "Observing",
+          "waiting_config": "Waiting for thermal model",
           "running": "Running",
           "paused_fault": "Paused (fault)"
         }
@@ -313,20 +251,11 @@
       "advised_flow": {
         "name": "Advised flow temperature"
       },
-      "integral": {
-        "name": "Integral"
-      },
-      "outdoor_effective": {
-        "name": "Effective outdoor temperature"
-      },
       "last_execution": {
         "name": "Last execution"
       },
       "param_version": {
         "name": "Parameter version"
-      },
-      "takeover": {
-        "name": "Takeover"
       },
       "writes_24h": {
         "name": "Writes in 24 h"
@@ -340,8 +269,8 @@
       "last_analysis": {
         "name": "Last analysis"
       },
-      "thermal_shadow": {
-        "name": "Thermal model shadow prediction"
+      "thermal_model": {
+        "name": "Thermal model & forecast"
       }
     },
     "binary_sensor": {
@@ -350,9 +279,6 @@
       },
       "window_frozen": {
         "name": "Window freeze"
-      },
-      "sunlight": {
-        "name": "Possible sunlight"
       },
       "inputs_problem": {
         "name": "Input problem"
@@ -368,9 +294,6 @@
       "run_analysis": {
         "name": "Run daily analysis"
       },
-      "run_calibration": {
-        "name": "Run calibration"
-      },
       "resume_writes": {
         "name": "Clear write-failure pause"
       }
@@ -381,12 +304,6 @@
       },
       "report_end": {
         "name": "Report end"
-      },
-      "calibration_start": {
-        "name": "Calibration start"
-      },
-      "calibration_end": {
-        "name": "Calibration end"
       }
     },
     "switch": {
@@ -402,11 +319,8 @@
       "away_today": {
         "name": "Away today"
       },
-      "model_control": {
-        "name": "Thermal model control"
-      },
       "auto_tune": {
-        "name": "Daily analysis & auto-tuning"
+        "name": "Daily auto-update model"
       }
     },
     "number": {
@@ -456,17 +370,7 @@
     },
     "run_daily_analysis": {
       "name": "Run daily analysis",
-      "description": "Analyse the last 3 complete days; applies a tuning step only when authorised and the auto-tuning switch is on.",
-      "fields": {
-        "entry_id": {
-          "name": "Config entry",
-          "description": "Optional; defaults to all / first entry."
-        }
-      }
-    },
-    "run_calibration": {
-      "name": "Run calibration",
-      "description": "Run baseline calibration on the configured manual heating period.",
+      "description": "Summarise the last 3 days, archive 60-day thermal features, score yesterday's plan predictions, and update the thermal model if enabled.",
       "fields": {
         "entry_id": {
           "name": "Config entry",
@@ -490,12 +394,6 @@
       "options": {
         "control": "Control",
         "monitor": "Monitor only"
-      }
-    },
-    "base_preset": {
-      "options": {
-        "normal": "Normal",
-        "energy_saving": "Energy Saving"
       }
     }
   }

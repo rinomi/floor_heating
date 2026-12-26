@@ -1,4 +1,4 @@
-"""FR-18 自包含 Markdown 分析报告的渲染（纯函数，不读取 HA）。"""
+"""FR-18 自包含 Markdown 分析报告的渲染（纯函数，不读取 HA；纯热模型版）。"""
 
 from __future__ import annotations
 
@@ -6,45 +6,51 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any
 
-from .params import PARAM_SPECS
+from .params import DEGREE_DAY_BASE, LIMIT_LOW_MINUTES, LIMIT_OVERSHOOT_MINUTES, PARAM_SPECS
 from .series import Series, to_float
 
 ANALYSIS_PROMPT = (
-    "请依据本报告分析地暖锅炉系统的运行表现。先说明数据覆盖、缺失和结论可信度，再评估舒适达标、"
-    "温度过冲、预热、燃气消耗及可辨别的启停情况；安全优先，舒适与节能同等重要。区分事实与推测，指出可能原因，并给出有优先级的"
-    "参数或算法改进建议、预期风险、验证方法和回退条件。不要假定缺失数据存在，也不要仅凭启停次数或"
-    "历史回放宣称节气。安全范围未知时不要建议突破限制；不要直接操作设备或修改参数，所有建议由用户确认。"
+    "请依据本报告分析地暖锅炉纯热模型系统的运行表现。先说明数据覆盖、缺失和结论可信度，再评估控温误差"
+    "（稳态舒适 95% 分位偏差、剧变天气恢复表现、到点达标与过冲）、热模型参数稳定性、预测误差、燃气消耗及可辨别的启停情况；"
+    "安全优先，舒适与节能同等重要。区分事实与推测，指出可能原因，并给出有优先级的改进建议、预期风险与验证方法。"
+    "不要假定缺失数据存在，也不要仅凭启停次数或总燃气量（含生活用气）宣称节气。安全范围未知时不要建议突破限制；"
+    "不要直接操作设备或修改参数，所有建议由用户确认。"
 )
 
 SYSTEM_OVERVIEW = """\
 - 燃气锅炉（林内，型号代码 0F06000C，经林内云端集成接入 HA）+ 五回路地暖；各回路温控面板独立控制，本系统不控制面板。
 - 主卧、次卧、书房为木地板，其余为地砖。
-- 本系统是 HA 自建集成：每 10 分钟按时间表、室外温度和室温计算出水温度与供暖需求，经唯一控制闸门下发。
+- 本系统是 HA 自建集成：基于 2 状态灰箱 RC 热模型 + 温和在线偏差观测器 + 12 小时逐小时天气预报，每 10 分钟通过 12 小时滚动优化（Mini-MPC）计算供暖需求与普通模式出水设定，经唯一控制闸门下发。
 - 天气（和风天气）与锅炉接入均依赖云端。"""
 
-CONTROL_LOGIC = """\
-1. 模式：睡眠 / 离家（工作日且「今天在家」关闭，或「今天离家」）/ 舒适，各有目标室温；预热按完整目标减 min(P-11, 回温速度 × P-12 / 60) 规划，实际仍向完整目标控制；到点及宽限内达标均非保证。
+CONTROL_LOGIC = f"""\
+1. 模式：睡眠 / 离家（工作日且「今天在家」关闭，或「今天离家」）/ 舒适，各有目标室温；到点容差 P-11、完整目标宽限 P-12。
 2. 室温：参与控制的传感器 20 分钟均值加权平均；失效或读数长期不变时临时屏蔽；传感器之间不相互比较，局部热源靠安装位置规避。
-3. 出水 = P-04 + P-05 ×（20 − 有效室外温度）+（目标 − 20）× 目标平移系数 + 积分；有效室外温度取当前值与未来 2 小时逐小时预报的平均值（降温、回暖都提前反映）；室外温度超出 X-28～X-29 视为输入无效。
-4. 积分：P-06 ×（目标 − 室温）× 周期小时数，限制在 ±P-07，含防饱和；开窗冻结（门窗传感器开窗，或任一参与控制的传感器自身 10 分钟内快速下降 / 关窗后快速回升）、供暖需求关闭、暂停或执行失败时不累加。
-5. 供暖需求：离家 / 睡眠按 X-04 回差；室温高于舒适目标 0.5°C 时先建议出水下限，确认低设定及持续过热均满足 X-13 / X-15 后，若启用节能阶段则先切林内节能模式并再等 X-15，仍过热才请求停供；降至目标 − P-11 恢复并退出节能阶段。停供默认切林内户外模式（防冻待机）而非关机。锅炉处于燃烧中且本段燃烧不足 X-31 分钟时推迟停供，最多推迟 X-32 分钟。请求开停不等于燃烧器点火。
-6. 闸门：校验总控、暂停自动控制开关、输入、建议、上下限和锅炉模式；已确认设备设定下限为 45°C；林内写操作间隔 ≥ P-15、24 小时 ≤ P-16 次，只操作采暖 climate，不操作生活热水；仅以独立设定回读确认执行。
-7. 每日分析：每天 06:30 自动运行，也可手动触发；在 HA 本地按固定规则复盘最近 3 个完整日，不调用 AI。数据覆盖率不足 90% 或到点 / 过冲证据不足时不调参；回温不足与过冲并存时同时记录证据，不片面调整。已接管（FR-17 初始校准通过）且证据充分、通过留出日期验证时，每次最多自动调整一个参数（P-04 / P-05 / P-10），相对用户设定或校准值的累计变化有上限（P-04 ±3°C、P-05 ±0.3、P-10 ±0.2°C/h），超出则只提示；「每日分析与自动调参」开关关闭时不运行定时分析，手动运行也只记录建议。分析可能更新掉温系数估计，该估计不属于参数表中的配置值。
-8. AI 报告分析：由用户将本报告交给 AI 后进行，与上述每日固定规则分析不同。可依据证据评估全部参数、时段和传感器配置，不受固定规则候选范围限制；安全边界和林内写入限制不得绕过，建议均须用户确认后实施。"""
+3. 热模型：2 状态灰箱 RC 模型（地暖层 Tf、室温 Tr，5 个带独立物理边界的参数 a1/a2/b1/b2/b3），配合温和在线偏差补偿 d（开窗或传感器变动时冻结 d）与 5 分钟精准累计燃烧占比。
+4. 决策：每 10 分钟接入未来 12 小时逐小时温度与云量预报，在 [P-08, P-09] 整数出水档位与开停时机上做统一 12 小时轻量滚动优化，同时内置林内写入限频与最短开停约束。供暖固定使用普通模式。
+5. 安全护栏与停供：舒适过热（高于目标 0.5°C）先降出水下限，确认处于下限 {LIMIT_LOW_MINUTES} 分钟且过热 {LIMIT_OVERSHOOT_MINUTES} 分钟后直接停供（默认切林内户外模式防冻待机），降至目标 − P-11 恢复；停供前受燃烧保护 X-31/X-32 约束。室温低于目标 0.8°C 以上时硬防呆禁止停供或降档。全部室温或室外温度失联超时时按 FR-09 执行 45°C 安全保底。
+6. 闸门：校验总控、暂停开关、热模型就绪、输入、上下限（独立 ≥45°C）与锅炉模式；林内写操作间隔 ≥P-15、24 小时 ≤P-16 次，只操作采暖 climate，仅以普通模式独立设定回读确认执行。
+7. 每日任务：每天 06:30 运行，汇总近 3 日控温与启停指标、将 5 分钟特征追加写入独立 60 天历史文件、按「决策当刻预报 + 模型计划」对昨日预测评分；若「每日自动更新模型」开启，拟合新参数并经物理范围、单日 1.5 倍变幅上限与近 3 天验证集三道护栏检验，不通过则沿用上一版稳定模型并通知，永不自动停机或切回旧曲线。"""
 
 LIMITATIONS = """\
 - 燃气表读数包含生活热水及其他生活用气，无法分离纯采暖用气；每度日用气量仅供参考。
 - 林内 climate 的 current_temperature 是目标值副本，不是实测出水水温；设温命令后本地目标值可能乐观更新。
-- 燃烧状态 32「燃烧中」按采暖燃烧计入点火统计（「热水加热」不计）；该对应关系由用户观察确认，未经厂家文档核实。
-- 锅炉内部在低负荷时的自行启停无法被外部控制消除；节能 / 户外模式的实际回水与防冻行为以林内设备为准。
-- 回水管壁温度不代表水温；南阳台照度 1000 lx 封顶，只能粗略标记明亮时段，不能测量太阳辐射。
+- 燃烧状态 32「燃烧中」按采暖燃烧计入点火统计与热模型输入（「热水加热」不计）；该对应关系由用户观察确认，未经厂家文档核实。
+- 锅炉内部在低负荷时的自行启停无法被外部控制消除；户外防冻模式实际行为以林内设备为准。
+- 回水管壁温度不代表水温，仅记录观察，不参与控制与安全校验。
 - 室温不能代表地面温度；出水安全范围须依据设备和地暖构造确认。
-- 原始状态历史默认保留约 10 天，超出部分不可恢复。"""
+- HA Recorder 原始状态历史默认保留约 10 天；热模型另独立保留最近 60 天 5 分钟特征数据。"""
 
 MAX_ROWS_PER_SERIES = 3000
 TEMPERATURE_REPORT_INTERVAL = timedelta(minutes=10)
-MODE_NAMES = {"off": "关闭", "heat": "采暖（预设未知）", "normal": "普通", "energy_saving": "节能",
-              "outdoor": "户外", "rapid": "快速"}
+MODE_NAMES = {
+    "off": "关闭",
+    "heat": "采暖（预设未知）",
+    "normal": "普通",
+    "energy_saving": "节能",
+    "outdoor": "户外",
+    "rapid": "快速",
+}
 
 
 def sample_temperature_history(series: Series) -> Series:
@@ -67,7 +73,6 @@ class ReportSeries:
     entity_id: str | None
     unit: str
     kind: str
-    """「原始状态变化」或「长期统计（小时均值/最小/最大）」等。"""
     rows: list[tuple[str, ...]] = field(default_factory=list)
     columns: tuple[str, ...] = ("时间", "值")
     note: str | None = None
@@ -90,6 +95,7 @@ class ReportData:
     series: list[ReportSeries]
     events: list[dict[str, Any]]
     daily: list[dict[str, Any]]
+    thermal: dict[str, Any] = field(default_factory=dict)
     notes: list[str] = field(default_factory=list)
 
 
@@ -139,7 +145,9 @@ def render(data: ReportData) -> str:
     add("")
     add(SYSTEM_OVERVIEW)
     add("")
-    add("控制目标：安全 > 舒适与节能（并列）> 可追溯 > 可迭代。舒适示意：在家 20–21°C、睡眠约 18°C、离家暂定 17°C。")
+    add("控制目标：安全 > 舒适与节能（并列）> 可追溯 > 可迭代。"
+        "控温验收目标：天气稳定时舒适 95% 偏差 ≤0.5°C、到点不低于目标 − 0.5°C 且 60 分钟内达标；"
+        "天气剧变时最大偏离 ≤0.8°C，3～6 小时内拉回 ±0.3°C 内。")
     add("")
     add(CONTROL_LOGIC)
     add("")
@@ -175,12 +183,8 @@ def render(data: ReportData) -> str:
     add("")
     add("### 4.5 参数")
     add("")
-    add("下表最后一列表示每日固定规则分析是否可自动调整该参数（受累计变化上限约束），"
-        "不限制 AI 报告分析可以评估的参数范围。「否」不代表该值已验证合理或永远不能调整。")
-    add("")
-    out += _table(("编号", "名称", "值", "单位", "允许范围", "每日分析可自动调整"), [
-        (spec.code, spec.label, data.params.get(key), spec.unit,
-         f"{spec.minimum}–{spec.maximum}", "是" if spec.auto_tunable else "否")
+    out += _table(("编号", "名称", "值", "单位", "允许范围"), [
+        (spec.code, spec.label, data.params.get(key), spec.unit, f"{spec.minimum}–{spec.maximum}")
         for key, spec in PARAM_SPECS.items()
     ])
     add("")
@@ -196,37 +200,60 @@ def render(data: ReportData) -> str:
     else:
         add("无可获得的参数变更记录。")
     add("")
+    add("### 4.7 热模型状态与近期在线评估")
+    add("")
+    th = data.thermal or {}
+    model = th.get("model")
+    if model:
+        obs = th.get("state") or {}
+        out += _table(("项目", "值"), [
+            ("协议", model.get("protocol")),
+            ("最近拟合时间", model.get("fitted_at")),
+            ("训练样本点 / 拟合 RMSE", f"{model.get('points')} 点 / {model.get('rmse')}°C"),
+            ("参数 (a1, a2, b1, b2, b3)", model.get("params")),
+            ("期望燃烧占比", model.get("duty")),
+            ("最近观测状态 (Tf, Tr, d)", obs),
+            ("最近更新结果", th.get("last_update")),
+        ])
+        tests = [t for t in (th.get("tests") or []) if t.get("horizons")][-14:]
+        if tests:
+            add("")
+            out += _table(
+                ("日期", "2h 模型/基线 (°C)", "4h 模型/基线 (°C)", "6h 模型/基线 (°C)", "4h 样本数"),
+                [(
+                    t.get("day"),
+                    f"{_known((t['horizons'].get('2') or {}).get('model_rmse'))} / {_known((t['horizons'].get('2') or {}).get('persistence_rmse'))}",
+                    f"{_known((t['horizons'].get('4') or {}).get('model_rmse'))} / {_known((t['horizons'].get('4') or {}).get('persistence_rmse'))}",
+                    f"{_known((t['horizons'].get('6') or {}).get('model_rmse'))} / {_known((t['horizons'].get('6') or {}).get('persistence_rmse'))}",
+                    _known((t['horizons'].get('4') or {}).get('n')),
+                ) for t in tests],
+            )
+    else:
+        add("尚未建立热模型。")
+    add("")
     add("## 5. 每日指标")
     add("")
-    add("口径：度日数 = max(度日基准 − 室外日均温, 0)；燃气为燃气表累计读数差（跳过归零/换表）；"
-        "度日数为零时每度日用气量标为不适用。燃气含生活用气。到点低于容差统计至首次达到目标 − P-11；"
-        "完整目标迟到从 P-12 宽限结束起统计至首次达到完整目标；已在宽限内达到则为零。"
-        "按计划目标的历史变化及 5 分钟采样估计，缺失 / 排除数据标为未知。"
-        "使用分析时参数重新计算历史，不代表历史当时的策略效果；不同口径不能直接比较。"
-        "旧口径仅表示宽限后低于容差的时长，不与新指标混同。")
-    add("燃烧时长按 5 分钟采样估计；每次燃烧时长与短周期仅统计当日内起止均可确认的完整周期。")
+    add(f"口径：度日数 = max({DEGREE_DAY_BASE}°C − 室外日均温, 0)；燃气为燃气表累计读数差（含生活用气）；"
+        "舒适 95% 偏差为舒适时段（排除开窗冻结）室温与目标绝对偏差的 95% 分位数；"
+        "到点低于容差统计至首次达到目标 − P-11；完整目标迟到从 P-12 宽限结束起统计至首次达到完整目标。")
     add("")
     if data.daily:
         out += _table(
-            ("日期", "覆盖率", "燃气 m³", "度日", "m³/度日", "室外均温", "室温均值", "最大过冲",
-             "到点低于容差(分)", "宽限后未达完整目标(分)", "旧口径：宽限后低于容差(分)", "统计口径 P-11 / P-12",
-             "积分均值", "日照标记(分)", "需求切换", "供暖启停切换", "燃烧器点火",
-             "燃烧时长(分)", "每次燃烧时长(分)", "短周期次数", "过渡期"),
+            ("日期", "覆盖率", "燃气 m³", "度日", "m³/度日", "室外均温", "室温均值", "舒适 P95 偏差",
+             "最大过冲", "到点低于容差(分)", "宽限后未达完整目标(分)", "统计口径 P-11 / P-12",
+             "需求切换", "供暖启停切换", "燃烧器点火", "燃烧时长(分)", "每次燃烧时长(分)"),
             [(
                 d["day"],
                 ", ".join(f"{k} {v:.0%}" for k, v in d["coverage"].items()),
                 d["gas_m3"], d["degree_days"],
                 _known(d.get("gas_per_degree_day")) if d.get("degree_days") != 0 else "不适用",
-                d["t_out_mean"], d["room_mean"], d["max_overshoot"],
+                d["t_out_mean"], d["room_mean"], _known(d.get("comfort_p95_error")), d["max_overshoot"],
                 _known(d.get("arrival_below_tolerance_minutes")), _known(d.get("full_target_late_minutes")),
-                _known(d.get("arrival_miss_minutes")),
                 _arrival_criteria(d.get("arrival_criteria")),
-                d["integral_mean"], d["sun_minutes"], d["demand_switches"], d["hvac_switches"],
+                d["demand_switches"], d["hvac_switches"],
                 d["burner_starts"] if d["burner_starts"] is not None else "未知",
                 d.get("burner_minutes") if d.get("burner_minutes") is not None else "未知",
                 ", ".join(str(v) for v in d.get("burner_runs", [])) or "无完整周期或未知",
-                d.get("short_cycles") if d.get("short_cycles") is not None else "未知",
-                "是" if d["transition_day"] else "否",
             ) for d in data.daily],
         )
         preset_rows = [
@@ -238,9 +265,6 @@ def render(data: ReportData) -> str:
         if preset_rows:
             add("")
             add("### 按锅炉实际模式分组的燃烧启停")
-            add("")
-            add("用于对比普通 / 节能 / 户外模式下的燃烧器启停频率（A/B 观察）。点火次数按点火时刻所在模式归类；"
-                "平均停歇 = (模式时长 − 燃烧时长) / 点火次数；燃气表含生活用气，不按模式拆分。")
             add("")
             out += _table(
                 ("日期", "模式", "时长(分)", "室外均温", "燃烧器点火", "点火/小时", "燃烧时长(分)",

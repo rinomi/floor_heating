@@ -1,4 +1,4 @@
-"""FR-12 停机后恢复的控制状态规则。"""
+"""FR-12 停机后恢复的控制状态规则（纯热模型版，已移除旧曲线积分衰减）。"""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ from datetime import datetime, timedelta
 
 from .control import ControlState
 
-SNAPSHOT_VERSION = 1
+SNAPSHOT_VERSION = 2
 
 
 @dataclass(frozen=True)
@@ -28,7 +28,7 @@ def restore_control_state(
     now: datetime,
     current_season: str,
 ) -> RestoreOutcome:
-    if not snapshot or snapshot.get("version") != SNAPSHOT_VERSION:
+    if not snapshot or snapshot.get("version") not in (1, SNAPSHOT_VERSION):
         return RestoreOutcome(ControlState(), "无快照或格式版本不符，使用默认值", None)
     try:
         state = ControlState.from_dict(snapshot.get("control"))
@@ -36,19 +36,17 @@ def restore_control_state(
     except (KeyError, TypeError, ValueError):
         return RestoreOutcome(ControlState(), "快照损坏，使用默认值", None)
 
-    if snapshot.get("season_id") != current_season:
-        return RestoreOutcome(ControlState(), "新采暖季，使用默认值并清零积分", now - saved_at)
-
     downtime = max(now - saved_at, timedelta(0))
-    if downtime <= timedelta(hours=12):
-        integral, rule = state.integral, "停机 ≤ 12 小时，积分照旧"
-    elif downtime <= timedelta(days=3):
-        integral, rule = state.integral / 2, "停机 12 小时–3 天，积分减半"
-    else:
-        integral, rule = 0.0, "停机 > 3 天，积分清零"
+    if snapshot.get("season_id") != current_season:
+        return RestoreOutcome(ControlState(), "新采暖季，重置控制状态", downtime)
 
     freeze = state.freeze_until if state.freeze_until and state.freeze_until > now else None
+    rule = "已恢复供暖需求状态"
     if state.freeze_until and freeze is None:
         rule += "；开窗冻结已过期不恢复"
-    restored = replace(state, integral=integral, freeze_until=freeze, last_cycle_at=None)
+    elif freeze is not None:
+        rule += "；保留未过期的开窗冻结"
+    if snapshot.get("version") == 1:
+        rule += "（已从 v1 快照升级，忽略旧曲线积分）"
+    restored = replace(state, freeze_until=freeze, last_cycle_at=None)
     return RestoreOutcome(restored, rule, downtime)

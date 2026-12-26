@@ -1,11 +1,11 @@
-"""耗时任务：初始校准（FR-17）、每日分析（FR-13）、报告生成（FR-18）。
+"""耗时任务：每日运行汇总、60 天独立特征库归档、纯热模型拟合与验证、报告生成（v0.3）。
 
 历史查询走 Recorder executor，计算与文件读写走 executor；同一时间只运行一个任务。
+已移除 FR-17 手动初始校准、FR-13 旧曲线自动调参及 FR-19 照度逻辑。
 """
 
 from __future__ import annotations
 
-from bisect import bisect_left
 from html import escape
 import logging
 import os
@@ -16,7 +16,6 @@ from typing import TYPE_CHECKING, Any
 
 from homeassistant.components.http.auth import async_sign_path
 from homeassistant.helpers import entity_registry as er
-from homeassistant.helpers.sun import get_astral_event_date
 from homeassistant.util import dt as dt_util
 
 from . import history
@@ -26,55 +25,42 @@ from .const import (
     CONF_BURNER,
     CONF_CLIMATE,
     CONF_GAS,
-    CONF_ECO_STAGE,
-    CONF_BASE_PRESET,
-    CONF_ILLUMINANCE,
-    CONF_OUTDOOR_STOP,
     CONF_OUTDOOR,
+    CONF_OUTDOOR_STOP,
     CONF_RETURN_PIPE,
-    CONF_SETPOINT_ECO,
     CONF_SETPOINT_NORMAL,
     CONF_WEATHER,
     CONF_WINDOW,
-    RINNAI_PRESETS,
     DOMAIN,
     ENTITY_KEYS,
     ENTITY_LABELS,
     EVENT_DAILY,
-    EVENT_PARAMS,
     REPORT_DIR,
     REPORT_KEEP,
     REPORT_LINK_HOURS,
     REPORT_MAX_DAYS,
     REPORT_URL,
+    RINNAI_PRESETS,
     SCHEDULE_DEFAULTS,
-    SOURCE_ANALYSIS,
-    SWITCH_ANALYSIS,
-    SWITCH_MANUAL,
-    SWITCH_MODEL,
-    SWITCH_SEASON,
+    SWITCH_MODEL_UPDATE,
 )
-from .core.analysis import AnalysisInputs, TuningDecision, decide_tuning, summarize
-from .core.calibration import CalibrationInputs, calibrate
-from .core.gate import HVAC_HEAT, WRITABLE_PRESETS
-from .core.params import param_label
-from .core.recovery import season_id
+from .core import thermal
+from .core.analysis import AnalysisInputs, summarize
 from .core.report import ReportData, ReportSeries, render, sample_temperature_history
 from .core.room import ROLE_CONTROL
 from .core.series import Series
-from .core import thermal
 
 if TYPE_CHECKING:
     from .runtime import FloorHeatingRuntime
 
 _LOGGER = logging.getLogger(__name__)
 
-# 本集成实体的 unique_id 后缀，用于从 Recorder 读取自身决策历史
+THERMAL_KEEP = 60
+
 OWN_KEYS = {
     "target": "sensor",
     "scheduled_target": "sensor",
     "mode": "sensor",
-    "integral": "sensor",
     "advised_flow": "sensor",
     "heat_demand": "binary_sensor",
     "window_frozen": "binary_sensor",
@@ -109,104 +95,25 @@ def _preset_series(states: dict, climate: str | None) -> Series:
     return [(t, RINNAI_PRESETS.get(value, value)) for t, value in _series(states, climate, "preset_mode")]
 
 
-# ---------------------------------------------------------------- FR-17 初始校准
+# ---------------------------------------------------------------- 首次启动自动建立模型
 
-async def async_calibrate(runtime: FloorHeatingRuntime) -> None:
-    if runtime._calibration_running:
-        runtime._notify_once("takeover", "初始校准未启动", "已有校准任务正在运行")
+async def async_ensure_thermal_model(runtime: FloorHeatingRuntime) -> None:
+    """启动恢复时若尚无有效 rc2_v1 模型，后台尝试利用 Recorder / 历史库建立首个模型。"""
+    if runtime._valid_model() is not None or runtime._job_lock.locked():
         return
-    runtime._calibration_running = True
-    runtime._refresh_view()
-    try:
-        async with runtime._job_lock:
-            await _calibrate(runtime)
-    finally:
-        runtime._calibration_running = False
+    async with runtime._job_lock:
+        if runtime._valid_model() is not None:
+            return
+        now = dt_util.now()
+        try:
+            await _thermal_update(runtime, now, allow_update=True, score_yesterday=False)
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.warning("启动自动建立热模型失败：%s", err)
+        await runtime._save(now)
         runtime._refresh_view()
 
 
-async def _calibrate(runtime: FloorHeatingRuntime) -> None:
-    now = dt_util.now()
-    start, end = runtime.calibration_period()
-    period = f"{start.isoformat()}~{end.isoformat()}" if start and end else None
-    reasons: list[str] = []
-    evidence: dict[str, Any] = {}
-    suggested: dict[str, float] = {}
-    try:
-        if start is None or end is None:
-            reasons.append("尚未选择手动采暖基线时段")
-        else:
-            if end > now:
-                reasons.append("基线时段结束时间晚于当前时间")
-            boiler = runtime.boiler_snapshot()
-            if boiler.hvac_mode != HVAC_HEAT or boiler.preset not in WRITABLE_PRESETS:
-                reasons.append("锅炉当前未确认处于普通或节能采暖模式，不擅自开炉")
-            climate = runtime.entity(CONF_CLIMATE)
-            normal = runtime.entity(CONF_SETPOINT_NORMAL)
-            eco = runtime.entity(CONF_SETPOINT_ECO)
-            ids = [c.entity_id for c in runtime.room_configs]
-            ids += [e for e in (runtime.entity(CONF_OUTDOOR), runtime.entity(CONF_GAS),
-                                normal, eco) if e]
-            history_end = min(end, now)
-            states = await history.async_states(runtime.hass, ids, start, history_end)
-            if climate:
-                states.update(await history.async_states(runtime.hass, [climate], start, history_end, attributes=True))
-            inputs = CalibrationInputs(
-                start=start,
-                end=history_end,
-                room_sensors=_room_series(runtime, states),
-                outdoor=_series(states, runtime.entity(CONF_OUTDOOR)),
-                gas=_series(states, runtime.entity(CONF_GAS)),
-                hvac=_series(states, climate),
-                preset=_preset_series(states, climate),
-                normal_setpoint=_series(states, normal),
-                eco_setpoint=_series(states, eco),
-                raw_history_start=history.raw_history_start(runtime.hass, now),
-            )
-            result = await runtime.hass.async_add_executor_job(calibrate, inputs, runtime.params)
-            reasons += result.reasons
-            evidence = result.evidence
-            suggested = result.params
-    except Exception as err:  # noqa: BLE001
-        _LOGGER.exception("初始校准失败")
-        reasons.append(f"读取或计算失败：{err}")
-    takeover = {
-        "season_id": season_id(now),
-        "period": period,
-        "at": now.isoformat(),
-        "evidence": evidence,
-    }
-    if reasons:
-        takeover.update(status="failed", reasons=reasons)
-        runtime.store.data["takeover"] = takeover
-        msg = "未接管，继续手动供暖或补充数据。原因：\n- " + "\n- ".join(reasons)
-        runtime._notify_once("takeover", "初始校准未通过", msg)
-        runtime._record(now, EVENT_PARAMS, "初始校准未通过：" + "；".join(reasons), {"takeover": takeover})
-    else:
-        new = {**runtime.params, **suggested}
-        errors = await runtime.async_apply_params(new, "calibration", f"初始校准，基线 {period}")
-        if errors:
-            takeover.update(status="failed", reasons=errors)
-            runtime.store.data["takeover"] = takeover
-            runtime._notify_once("takeover", "初始校准未通过", "参数校验失败：" + "；".join(errors))
-        else:
-            runtime.control.integral = 0.0
-            takeover.update(status="active", reasons=[], params=suggested)
-            runtime.store.data["takeover"] = takeover
-            lines = [f"接管时间：{now:%Y-%m-%d %H:%M}", f"基线时段：{period}", f"参数版本：{runtime.param_version}"]
-            lines += [f"{param_label(k)} = {v}" for k, v in suggested.items()]
-            lines.append("P-05 斜率沿用当前值，未据几天数据拟合；积分从 0 开始。")
-            if note := evidence.get("curve_base_note"):
-                lines.append(note)
-            if cov := evidence.get("coverage"):
-                lines.append("覆盖率：" + "，".join(f"{k} {v:.0%}" for k, v in cov.items()))
-            runtime._notify_once("takeover", "已自动接管", "\n".join(lines))
-            runtime._record(now, EVENT_PARAMS, "初始校准通过，已接管：" + "；".join(lines), {"takeover": takeover})
-    await runtime._save(now)
-    runtime._refresh_view()
-
-
-# ---------------------------------------------------------------- FR-13 每日分析
+# ---------------------------------------------------------------- 每日汇总与热模型更新（06:30）
 
 async def async_daily_analysis(runtime: FloorHeatingRuntime, scheduled: bool = False) -> dict[str, Any]:
     if runtime._job_lock.locked():
@@ -214,21 +121,29 @@ async def async_daily_analysis(runtime: FloorHeatingRuntime, scheduled: bool = F
     async with runtime._job_lock:
         now = dt_util.now()
         try:
-            result = await _daily_analysis(runtime, now)
+            result = await _daily_summary(runtime, now)
         except Exception as err:  # noqa: BLE001
-            _LOGGER.exception("每日分析失败")
-            msg = f"每日分析失败，未产生调参：{err}"
+            _LOGGER.exception("每日汇总失败")
+            msg = f"每日汇总失败：{err}"
             runtime._notify_once("analysis", "每日分析失败", msg)
             runtime._record(now, EVENT_DAILY, msg, {"error": str(err)})
             result = {"at": now.isoformat(), "error": str(err)}
-        runtime.store.data["last_analysis"] = result
+
         try:
-            await _thermal_shadow(runtime, now)
-        except Exception as err:  # noqa: BLE001 - 影子预测失败不影响分析与调参
-            _LOGGER.exception("热模型影子预测失败")
-            runtime._record(now, EVENT_DAILY, f"热模型影子预测失败：{err}", {"thermal_error": str(err)})
-            runtime.store.data.setdefault("thermal", {})["last_test"] = {"skipped": str(err)}
-        runtime.disable_invalid_model(now)
+            allow_update = runtime.switch_on(SWITCH_MODEL_UPDATE) or runtime._valid_model() is None
+            thermal_note = await _thermal_update(runtime, now, allow_update=allow_update, score_yesterday=True)
+            if thermal_note:
+                prev_msg = result.get("message") or ""
+                result["message"] = f"{prev_msg}；{thermal_note}" if prev_msg else thermal_note
+                result["thermal"] = thermal_note
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.exception("热模型每日更新失败")
+            msg = f"热模型每日更新失败（继续沿用上一版有效模型）：{err}"
+            runtime._record(now, EVENT_DAILY, msg, {"thermal_error": str(err)})
+            runtime.store.data.setdefault("thermal", {})["last_update"] = msg
+            result["thermal_error"] = str(err)
+
+        runtime.store.data["last_analysis"] = result
         if scheduled:
             runtime.store.data["last_analysis_day"] = now.date().isoformat()
         await runtime._save(now)
@@ -236,28 +151,7 @@ async def async_daily_analysis(runtime: FloorHeatingRuntime, scheduled: bool = F
         return result
 
 
-def _excluded(runtime: FloorHeatingRuntime, start: datetime, end: datetime) -> list[tuple[datetime, datetime, str]]:
-    out: list[tuple[datetime, datetime, str]] = []
-    for ts in runtime.store.data.get("target_changes", []):
-        at = dt_util.parse_datetime(ts)
-        if at and at < end and at + timedelta(days=1) > start:
-            out.append((at, at + timedelta(days=1), "目标变更过渡期"))
-    return out
-
-
-def _daylight(runtime: FloorHeatingRuntime, start: datetime, end: datetime) -> list[tuple[datetime, datetime]]:
-    out = []
-    day = start.date()
-    while day <= end.date():
-        rise = get_astral_event_date(runtime.hass, "sunrise", day)
-        sset = get_astral_event_date(runtime.hass, "sunset", day)
-        if rise and sset:
-            out.append((rise, sset))
-        day += timedelta(days=1)
-    return out
-
-
-async def _daily_analysis(runtime: FloorHeatingRuntime, now: datetime) -> dict[str, Any]:
+async def _daily_summary(runtime: FloorHeatingRuntime, now: datetime) -> dict[str, Any]:
     params = runtime.params
     end = dt_util.start_of_local_day(now)
     start = end - timedelta(days=ANALYSIS_DAYS)
@@ -265,8 +159,7 @@ async def _daily_analysis(runtime: FloorHeatingRuntime, now: datetime) -> dict[s
     own = own_entity_ids(runtime)
     ids = [c.entity_id for c in runtime.room_configs]
     climate = runtime.entity(CONF_CLIMATE)
-    ids += [e for e in (runtime.entity(CONF_OUTDOOR), runtime.entity(CONF_GAS),
-                        runtime.entity(CONF_BURNER), runtime.entity(CONF_ILLUMINANCE)) if e]
+    ids += [e for e in (runtime.entity(CONF_OUTDOOR), runtime.entity(CONF_GAS), runtime.entity(CONF_BURNER)) if e]
     ids += [e for e in own.values() if e]
     states = await history.async_states(runtime.hass, ids, history_start, end)
     if climate:
@@ -282,14 +175,10 @@ async def _daily_analysis(runtime: FloorHeatingRuntime, now: datetime) -> dict[s
         target=_series(states, own["target"]),
         mode=_series(states, own["mode"]),
         demand=_series(states, own["heat_demand"]),
-        integral=_series(states, own["integral"]),
         freeze=_series(states, own["window_frozen"]),
         hvac=_series(states, climate),
         preset=_preset_series(states, climate) or None,
         burner=_series(states, runtime.entity(CONF_BURNER)) or None,
-        illuminance=_series(states, runtime.entity(CONF_ILLUMINANCE)) or None,
-        daylight=_daylight(runtime, history_start, end),
-        excluded=_excluded(runtime, history_start, end),
     )
     summaries = await runtime.hass.async_add_executor_job(summarize, inputs, params)
     summaries = [s for s in summaries if s.day >= start.date().isoformat()]
@@ -298,212 +187,187 @@ async def _daily_analysis(runtime: FloorHeatingRuntime, now: datetime) -> dict[s
         runtime.store.data.setdefault("daily", []).append(d)
         cov = "，".join(f"{k} {v:.0%}" for k, v in s.coverage.items())
         gpd = f"{s.gas_per_degree_day:.3f}" if s.gas_per_degree_day is not None else "不适用"
+        p95 = f"{s.comfort_p95_error:.2f}°C" if s.comfort_p95_error is not None else "未知"
         floor = s.arrival_below_tolerance_minutes if s.arrival_below_tolerance_minutes is not None else "未知"
         full = s.full_target_late_minutes if s.full_target_late_minutes is not None else "未知"
-        runtime._record(now, EVENT_DAILY,
-                        f"{s.day} 汇总：燃气表差 {s.gas_m3} m³（含生活用气），度日 {s.degree_days}，"
-                        f"m³/度日 {gpd}，最大过冲 {s.max_overshoot}°C，"
-                        f"到点低于容差 {floor} 分钟，宽限后未达完整目标 {full} 分钟；"
-                        f"历史按分析时 P-11={params['comfort_tolerance']}°C / P-12={params['arrival_grace']} 分钟重算，"
-                        f"覆盖率 {cov}",
-                        {"summary": d})
+        runtime._record(
+            now, EVENT_DAILY,
+            f"{s.day} 汇总：舒适 P95 偏差 {p95}，最大过冲 {s.max_overshoot}°C，"
+            f"到点低于容差 {floor} 分钟，宽限后未达完整目标 {full} 分钟；"
+            f"燃气表差 {s.gas_m3} m³（含生活用气），度日 {s.degree_days}，m³/度日 {gpd}；覆盖率 {cov}",
+            {"summary": d},
+        )
     daily = {d["day"]: d for d in runtime.store.data.get("daily", [])}
-    runtime.store.data["daily"] = [daily[k] for k in sorted(daily)][-60:]
-
-    ks = [k for s in summaries for k in s.cooling_k]
-    if ks:
-        ks.sort()
-        runtime.store.data["cooling_k"] = ks[len(ks) // 2]
-
-    cycle = runtime.view.get("cycle")
-    decision = decide_tuning(summaries, params, cycle.t_out_eff if cycle else None, runtime.tuning_baseline())
-    authorized, note = runtime.authorization(now)
-    if not authorized:
-        note = f"当前未接管（{note}）"
-    elif not runtime.switch_on(SWITCH_SEASON) or runtime.switch_on(SWITCH_MANUAL):
-        authorized, note = False, "采暖季总控关闭或已暂停自动控制"
-    elif runtime.switch_on(SWITCH_MODEL):
-        authorized, note = False, "热模型调控期间保留原策略参数"
-    if not runtime.switch_on(SWITCH_ANALYSIS):
-        authorized, note = False, "每日分析与自动调参开关已关闭"
-    applied = False
-    message: str
-    if decision.key is None:
-        message = f"每日分析未调参：{decision.skipped_reason}"
-        if decision.evidence:
-            message += "；依据：" + "；".join(decision.evidence)
-        if decision.skipped_reason and ("覆盖率" in decision.skipped_reason or "累计上限" in decision.skipped_reason):
-            runtime._notify_once("analysis", "每日分析跳过调参", message)
-    else:
-        change = f"{param_label(decision.key)} {decision.old} → {decision.new}"
-        basis = f"依据：{decision.rule}；" + "；".join(decision.evidence)
-        if not authorized:
-            message = f"每日分析建议 {change}，但{note}，只记录不修改。{basis}"
-        else:
-            errors = await runtime.async_apply_params({**params, decision.key: decision.new}, SOURCE_ANALYSIS, basis)
-            applied = not errors
-            if applied:
-                _absorb_integral(runtime, decision)
-                message = f"每日分析已自动调整 {change}。{basis}。如不认可，可在选项中改回，改回的值将作为新的基准。"
-                runtime._notify_once("analysis", "每日分析已自动调参", message)
-            else:
-                message = f"每日分析建议 {change}，但参数校验未通过（{'；'.join(errors)}），未修改。"
-                runtime._notify_once("analysis", "每日分析调参未执行", message)
-    runtime._record(now, EVENT_DAILY, message, {"decision": decision.as_dict(), "applied": applied})
+    runtime.store.data["daily"] = [daily[k] for k in sorted(daily)][-THERMAL_KEEP:]
+    msg = f"完成近 {len(summaries)} 日运行汇总" if summaries else "无完整日可汇总"
     return {
         "at": now.isoformat(),
         "range": [start.isoformat(), end.isoformat()],
         "days": [s.as_dict() for s in summaries],
-        "decision": decision.as_dict(),
-        "applied": applied,
-        "message": message,
+        "message": msg,
     }
 
 
-def _absorb_integral(runtime: FloorHeatingRuntime, decision: TuningDecision) -> None:
-    """吸收积分时曲线升高多少，积分就扣减多少，避免出水跳变。"""
-    change = decision.curve_delta_at.get("curve_change")
-    if not decision.absorb or change is None:
-        return
-    limit = runtime.params["integral_limit"]
-    runtime.control.integral = max(-limit, min(limit, runtime.control.integral - change))
+def _fit_and_validate(
+    full_data: thermal.ThermalData,
+    prev_params: tuple[float, ...] | None,
+    prev_duty: dict[str, Any] | None,
+) -> tuple[thermal.FitResult | None, thermal.ValidationOutcome]:
+    fit_res = thermal.fit(
+        full_data,
+        start=prev_params,
+        prior=prev_params,
+        max_step_ratio=thermal.MAX_DAILY_STEP_RATIO if prev_params is not None else None,
+    )
+    if fit_res is None:
+        return None, thermal.ValidationOutcome(False, "有效训练室温数据不足 3 天，无法拟合")
+    outcome = thermal.validate_candidate(fit_res, prev_params, prev_duty, full_data)
+    return fit_res, outcome
 
 
-# ---------------------------------------------------------------- FR-20 热模型影子预测
-
-THERMAL_DAYS = 14
-THERMAL_PROTOCOL = "origin_v3"
-THERMAL_BACKFILL_DAYS = 7
-THERMAL_KEEP = 60
-
-
-def _thermal_days(data: thermal.ThermalData, days: list[tuple[str, int, int]],
-                  previous: tuple[float, ...] | None) -> list[dict[str, Any]]:
-    """按日期顺序逐日盲测，参数逐日接力；碰到边界的全量拟合不接力也不发布。"""
-    out: list[dict[str, Any]] = []
-    for day, ts, te in days:
-        train = thermal.fit(data, ts, previous, prior=previous)
-        test = thermal.blind_test(train, data, ts, te) if train else None
-        full = thermal.fit(data, te, train.params if train else previous, prior=previous or (train.params if train else None))
-        if train is None or test is None or full is None:
-            out.append({"day": day, "skipped": "有效室温数据不足，无法拟合"})
-            continue
-        hits = thermal.bound_hits(full.params) if previous is not None else []
-        if not hits:
-            previous = full.params
-        out.append({"day": day, "train": train, "test": test, "full": None if hits else full, "hits": hits})
-    return out
-
-
-async def _thermal_shadow(runtime: FloorHeatingRuntime, now: datetime) -> None:
-    """用最近 14 天历史拟合，逐日盲测；新口径首次运行时回补最近 7 天中训练数据足够的日期（FR-20）。"""
+async def _thermal_update(
+    runtime: FloorHeatingRuntime,
+    now: datetime,
+    *,
+    allow_update: bool,
+    score_yesterday: bool,
+) -> str:
+    """每日归档 60 天独立 5 分钟特征库、评分昨日计划预测、并在三道护栏保护下更新 2 状态 RC 模型。"""
     end = dt_util.start_of_local_day(now)
-    test_from = end - timedelta(days=1)
-    raw_start = history.raw_history_start(runtime.hass, now) + timedelta(hours=1)
-    start = max(end - timedelta(days=THERMAL_DAYS), end - ((end - raw_start) // thermal.GRID_STEP) * thermal.GRID_STEP)
     until = end + ((now - end) // thermal.GRID_STEP) * thermal.GRID_STEP
-    th: dict[str, Any] = runtime.store.data.setdefault("thermal", {})
-    if th.get("protocol") != THERMAL_PROTOCOL:
-        th["protocol"] = THERMAL_PROTOCOL
-        th.pop("ready_notified", None)
-        th["readiness"] = thermal.readiness([])
-    day = test_from.date().isoformat()
-    if until - end < timedelta(hours=max(thermal.HORIZONS_H)):
-        # 尚无可评分日期不算分析失败，保留最近一次有效盲测，避免误关热模型调控
-        if (th.get("last_test") or {}).get("protocol") != THERMAL_PROTOCOL:
-            th["last_test"] = {"day": day, "skipped": "等待跨日预测的实测数据，06:00 后再评估"}
-        return
-    if test_from - start < thermal.MIN_TRAIN_POINTS * thermal.GRID_STEP:
-        th["last_test"] = {"day": day, "skipped": "训练历史不足 3 天"}
-        return
-    done = {r.get("day") for r in th.get("tests", []) if r.get("protocol") == THERMAL_PROTOCOL}
-    if day in done:
-        return
-    back = 1 if done else THERMAL_BACKFILL_DAYS
-    candidates = [test_from - timedelta(days=k) for k in range(back - 1, -1, -1)]
-    candidates = [d for d in candidates if d.date().isoformat() not in done]
+    raw_start = history.raw_history_start(runtime.hass, now) + timedelta(hours=1)
+    existing_rows = await runtime.history_store.async_load_rows()
+    # 首次无历史库时尽可能拉满 Recorder 保留期；已有历史库时拉最近 2 天补齐即可
+    lookback = timedelta(days=2) if existing_rows else timedelta(days=14)
+    start = max(
+        end - lookback,
+        end - ((end - raw_start) // thermal.GRID_STEP) * thermal.GRID_STEP,
+    )
+    if start >= until:
+        start = until - timedelta(days=1)
+
     climate = runtime.entity(CONF_CLIMATE)
-    normal, eco = runtime.entity(CONF_SETPOINT_NORMAL), runtime.entity(CONF_SETPOINT_ECO)
+    normal = runtime.entity(CONF_SETPOINT_NORMAL)
     burner = runtime.entity(CONF_BURNER)
-    ids = [c.entity_id for c in runtime.room_configs]
-    ids += [e for e in (runtime.entity(CONF_OUTDOOR), normal, eco, burner) if e]
-    states = await history.async_states(runtime.hass, ids, start, until)
     weather = runtime.entity(CONF_WEATHER)
-    if with_attributes := [e for e in (climate, weather) if e]:
-        states.update(await history.async_states(runtime.hass, with_attributes, start, until, attributes=True))
-    data = thermal.build_data(
-        start, until, _room_series(runtime, states),
+    ids = [c.entity_id for c in runtime.room_configs]
+    ids += [e for e in (runtime.entity(CONF_OUTDOOR), normal, burner) if e]
+    states = await history.async_states(runtime.hass, ids, start, until)
+    if with_attrs := [e for e in (climate, weather) if e]:
+        states.update(await history.async_states(runtime.hass, with_attrs, start, until, attributes=True))
+
+    recent_data = thermal.build_data(
+        start, until,
+        _room_series(runtime, states),
         _series(states, runtime.entity(CONF_OUTDOOR)),
-        _series(states, climate), _preset_series(states, climate),
-        _series(states, normal), _series(states, eco),
-        _series(states, weather, "cloud_coverage") or None,
+        _series(states, climate),
+        _preset_series(states, climate),
+        _series(states, normal),
+        cloud=(history.cloud_series(states.get(weather, [])) if weather else None) or None,
         burner=_series(states, burner) or None,
         burning_states=BURNER_BURNING_STATES,
     )
-    if data is None:
-        th["last_test"] = {"day": day, "skipped": "室外温度历史缺失"}
-        return
-    plans: list[tuple[str, int, int]] = []
-    skipped: dict[str, str] = {}
-    for d in candidates:
-        key = d.date().isoformat()
-        ts, te = bisect_left(data.times, d), bisect_left(data.times, d + timedelta(days=1))
-        covered = sum(v is not None for v in data.room[ts:te]) / max(te - ts, 1)
-        if sum(v is not None for v in data.room[:ts]) < thermal.MIN_TRAIN_POINTS:
-            skipped[key] = "有效训练室温数据不足 3 天"
-        elif covered < 0.8:
-            skipped[key] = f"盲测日室温覆盖率 {covered:.0%} < 80%"
-        else:
-            plans.append((key, ts, te))
-    if day in skipped:
-        th["last_test"] = {"day": day, "skipped": skipped[day]}
-    if not plans:
-        return
-    previous = None
-    model = th.get("model")
-    if (model and model.get("protocol") == THERMAL_PROTOCOL
-            and (fitted_until := dt_util.parse_datetime(model["range"][1]))
-            and fitted_until <= data.times[plans[0][1]]):
-        previous = tuple(float(model["params"][k]) for k in thermal.NAMES)
-    results = await runtime.hass.async_add_executor_job(_thermal_days, data, plans, previous)
-    message = ""
-    for res in results:
-        rday = res["day"]
-        if "skipped" in res:
-            if rday == day:
-                th["last_test"] = {"day": rday, "skipped": res["skipped"]}
-            continue
-        train, test, full = res["train"], res["test"], res["full"]
-        record = {"day": rday, "protocol": THERMAL_PROTOCOL, "train": train.as_dict(), **test.as_dict()}
-        if rday != day:
-            record["backfill"] = True
-        if res["hits"]:
-            record["not_published"] = "全量拟合参数 " + "、".join(res["hits"]) + " 碰到边界，保留上一版模型"
-        tests = [r for r in th.get("tests", []) if r.get("day") != rday] + [record]
-        th["tests"] = tests[-THERMAL_KEEP:]
-        th["last_test"] = record
-        if rday == day and full is not None:
-            state = await runtime.hass.async_add_executor_job(
-                thermal.observe, full.params, full.x0, thermal.with_duty(data, full.duty))
-            th["model"] = {**full.as_dict(), "protocol": THERMAL_PROTOCOL, "fitted_at": now.isoformat(),
-                           "range": [data.times[0].isoformat(), end.isoformat()]}
-            th["state"] = {"at": until.isoformat(), "x": [round(v, 4) for v in state]}
-        ready = thermal.readiness([r for r in th["tests"] if r.get("protocol") == THERMAL_PROTOCOL])
-        th["readiness"] = ready
-        h4 = test.horizons[thermal.EVENT_HORIZON_H]
-        message = (f"热模型影子预测 {rday}{'（回补）' if rday != day else ''} 盲测：4 小时预测 RMSE 模型 "
-                   f"{h4['model_rmse']}°C / 「室温不变」{h4['persistence_rmse']}°C（{h4['n']} 个起点），"
-                   f"停供后回温事件 {len(test.events)} 次；"
-                   + ("已达标" if ready["ready"] else "未达标：" + "；".join(ready["reasons"]))
-                   + (f"；{record['not_published']}" if res["hits"] else ""))
-        runtime._record(now, EVENT_DAILY, message, {"thermal": record, "readiness": ready})
-    ready = th["readiness"]
-    if ready["ready"] and not th.get("ready_notified") and (th.get("last_test") or {}).get("day") == day:
-        th["ready_notified"] = now.isoformat()
+
+    th: dict[str, Any] = runtime.store.data.setdefault("thermal", {})
+    if th.get("protocol") != thermal.PROTOCOL:
+        th["protocol"] = thermal.PROTOCOL
+        th["tests"] = []
+
+    merged_rows = existing_rows
+    if recent_data is not None:
+        new_rows = thermal.pack_rows(recent_data)
+        merged_rows = thermal.merge_history_rows(existing_rows, new_rows, now, thermal.HISTORY_KEEP_DAYS)
+        if err := await runtime.history_store.async_save_rows(merged_rows, now):
+            runtime._alert("store_error", err, "store")
+
+    full_data = await runtime.hass.async_add_executor_job(
+        thermal.unpack_rows, merged_rows,
+    )
+    if full_data is None:
+        msg = "热模型特征历史为空，跳过更新"
+        th["last_update"] = msg
+        return msg
+
+    # 1) 按新口径对昨日「决策计划 + 当刻预报」预测打分（需次日 06:00 后跨日实测齐全）
+    yday = (end - timedelta(days=1)).date().isoformat()
+    if score_yesterday and until - end >= timedelta(hours=max(thermal.HORIZONS_H)):
+        preds = runtime.store.data.get("plan_predictions") or []
+        scored = thermal.score_plan_predictions(preds, yday, full_data.times, full_data.room)
+        if scored is not None:
+            tests = [r for r in th.get("tests", []) if r.get("day") != yday] + [scored]
+            th["tests"] = tests[-THERMAL_KEEP:]
+            th["last_test"] = scored
+            h4 = scored["horizons"]["4"]
+            runtime._record(
+                now, EVENT_DAILY,
+                f"热模型 {yday} 在线计划评估：4h RMSE 模型 {h4['model_rmse']}°C / "
+                f"「室温不变」{h4['persistence_rmse']}°C（{h4['n']} 个起点）",
+                {"thermal_test": scored},
+            )
+
+    # 2) 若关闭了「每日自动更新模型」且已有有效模型，冻结参数不更新
+    existing_model = runtime._valid_model()
+    if not allow_update and existing_model is not None:
+        msg = "已关闭「每日自动更新模型」，保留当前模型参数"
+        th["last_update"] = msg
+        return msg
+
+    prev_params = (
+        tuple(float(existing_model["params"][k]) for k in thermal.NAMES)
+        if existing_model is not None
+        else None
+    )
+    prev_duty = existing_model.get("duty") if existing_model is not None else None
+
+    # 只用截至今日午夜前的历史训练（避免半天截断偏差），再用午夜至当前推进观测器
+    train_end_idx = next((i for i, t in enumerate(full_data.times) if t >= end), len(full_data.times))
+    train_slice = full_data.slice(train_end_idx) if train_end_idx >= thermal.MIN_TRAIN_POINTS else full_data
+
+    fit_res, outcome = await runtime.hass.async_add_executor_job(
+        _fit_and_validate, train_slice, prev_params, prev_duty
+    )
+
+    if fit_res is None or not outcome.accepted:
+        msg = f"热模型未更新（保留上一版稳定模型）：{outcome.reason}"
+        th["last_update"] = msg
+        runtime._record(now, EVENT_DAILY, msg, {"thermal_rejected": outcome.reason})
+        if existing_model is not None:
+            runtime._notify_once("thermal_update", "热模型更新已跳过", msg)
+        return msg
+
+    # 护栏全部通过，发布新模型并推进观测器到当前时刻
+    x_obs, d_obs = await runtime.hass.async_add_executor_job(
+        thermal.observe, fit_res.params, fit_res.x0, thermal.with_duty(full_data, fit_res.duty)
+    )
+    th["model"] = {
+        **fit_res.as_dict(),
+        "protocol": thermal.PROTOCOL,
+        "fitted_at": now.isoformat(),
+        "history_days": round(len(merged_rows) / 288.0, 1),
+        "range": [train_slice.times[0].isoformat(), train_slice.times[-1].isoformat()],
+    }
+    th["state"] = {
+        "at": full_data.times[-1].isoformat(),
+        "x": [round(x_obs[0], 4), round(x_obs[1], 4)],
+        "d": round(d_obs, 5),
+    }
+    val_note = (
+        f"（近 3 天验证 {outcome.val_rmse_new}°C vs 旧 {outcome.val_rmse_old}°C）"
+        if outcome.val_rmse_new is not None and outcome.val_rmse_old is not None
+        else ""
+    )
+    msg = (
+        f"热模型已更新（{fit_res.points} 点，拟合 RMSE {fit_res.rmse:.3f}°C，"
+        f"b2={fit_res.params[3]:.4f}，b3={fit_res.params[4]:.3f}）{val_note}"
+    )
+    th["last_update"] = msg
+    runtime._record(now, EVENT_DAILY, msg, {"thermal_model": th["model"]})
+    if existing_model is None:
         runtime._notify_once(
-            "thermal", "热模型影子预测已达标",
-            message + "。不会自动切换；如需使用，请在集成中手动开启「热模型调控」。",
+            "thermal_ready", "热模型已就绪",
+            msg + "。保持「采暖季总控」开启并关闭「暂停自动控制」后即可由纯热模型自动调控。",
         )
+    return msg
 
 
 # ---------------------------------------------------------------- FR-18 报告
@@ -512,10 +376,8 @@ REPORT_SERIES: tuple[tuple[str, str, str, str | None], ...] = (
     (CONF_OUTDOOR, "°C", "实测（原始状态变化）", None),
     (CONF_CLIMATE, "", "锅炉采暖模式（原始状态变化）", None),
     (CONF_SETPOINT_NORMAL, "°C", "设定值回读（普通模式）", None),
-    (CONF_SETPOINT_ECO, "°C", "设定值回读（节能模式）", None),
     (CONF_BURNER, "", "锅炉燃烧状态（「燃烧中」计为采暖燃烧）", None),
     (CONF_RETURN_PIPE, "°C", "回水管壁温度（不代表水温）", None),
-    (CONF_ILLUMINANCE, "lx", "照度（1000 lx 封顶，仅明暗标记）", None),
     (CONF_GAS, "m³", "累计值（含生活用气）", None),
     (CONF_WINDOW, "", "门窗状态", None),
 )
@@ -609,7 +471,6 @@ async def _build_report(runtime: FloorHeatingRuntime, now: datetime, start: date
         "scheduled_target": ("计划目标室温（不含预热）", "°C", "设定值（本集成计算）"),
         "mode": ("控制模式", "", "本集成状态"),
         "advised_flow": ("建议出水温度", "°C", "建议值（不等于已下发）"),
-        "integral": ("积分值", "°C", "本集成状态"),
         "heat_demand": ("供暖需求", "", "本集成状态"),
         "window_frozen": ("开窗冻结", "", "本集成状态"),
         "season": ("采暖季总控", "", "本集成开关"),
@@ -666,7 +527,7 @@ async def _build_report(runtime: FloorHeatingRuntime, now: datetime, start: date
         series.append(ReportSeries(
             "锅炉 climate 属性", climate, "°C", "climate 状态与目标属性",
             rows, ("时间", "模式", "预设", "目标值"),
-            note="林内 v1.0.9 目标值可能乐观更新，不能当作设备回读；以设定回读传感器为准。",
+            note="林内 v1.0.9 目标值可能乐观更新，不能当作设备回读；以普通模式设定回读传感器为准。",
         ))
 
     events = [
@@ -697,18 +558,17 @@ async def _build_report(runtime: FloorHeatingRuntime, now: datetime, start: date
         },
         status={
             "运行状态": runtime.status,
-            "自动控制授权": "是" if authorized else f"否（{auth_note}）",
+            "热模型授权": "是" if authorized else f"否（{auth_note}）",
+            "每日自动更新模型": "开启" if runtime.switch_on(SWITCH_MODEL_UPDATE) else "关闭（参数已冻结）",
             "滚动 24 小时写操作次数": len(runtime.gate.write_log),
             "写入暂停": "是" if runtime.gate.writes_paused else "否",
             "停供方式": "切户外模式" if runtime.stop_option(CONF_OUTDOOR_STOP) else "关闭采暖",
-            "舒适过热节能阶段": "启用" if runtime.stop_option(CONF_ECO_STAGE) else "关闭",
-            "基础预设": "节能" if runtime.stop_option(CONF_BASE_PRESET) == "energy_saving" else "普通",
-            "当前积分": round(runtime.control.integral, 3),
-            "掉温系数 k": runtime.store.data.get("cooling_k") or f"未估计（使用 X-18 回退值 {runtime.params['cooling_k_default']}）",
+            "供暖预设": "普通（固定）",
         },
         series=series,
         events=events,
         daily=daily,
+        thermal=runtime.store.data.get("thermal") or {},
         notes=notes,
     )
     return await runtime.hass.async_add_executor_job(render, data)

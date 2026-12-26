@@ -1,4 +1,4 @@
-"""内置开关：采暖季总控、暂停自动控制、今天在家、今天离家、每日分析与自动调参、热模型调控。"""
+"""内置开关：采暖季总控、暂停自动控制、今天在家、今天离家、每日自动更新模型。"""
 
 from __future__ import annotations
 
@@ -8,12 +8,18 @@ from homeassistant.components.switch import SwitchEntity
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
-from .const import SWITCH_ANALYSIS, SWITCH_AWAY_TODAY, SWITCH_HOME_TODAY, SWITCH_MANUAL, SWITCH_MODEL, SWITCH_SEASON
+from .const import (
+    SWITCH_AWAY_TODAY,
+    SWITCH_HOME_TODAY,
+    SWITCH_MANUAL,
+    SWITCH_MODEL_UPDATE,
+    SWITCH_SEASON,
+)
 from .entity import FloorHeatingEntity
 from .runtime import FloorHeatingRuntime
 
 # 固定实体 ID，供看门狗蓝图默认引用
-SWITCHES = (SWITCH_SEASON, SWITCH_MANUAL, SWITCH_HOME_TODAY, SWITCH_AWAY_TODAY, SWITCH_ANALYSIS, SWITCH_MODEL)
+SWITCHES = (SWITCH_SEASON, SWITCH_MANUAL, SWITCH_HOME_TODAY, SWITCH_AWAY_TODAY, SWITCH_MODEL_UPDATE)
 
 
 async def async_setup_entry(

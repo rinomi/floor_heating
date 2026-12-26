@@ -50,7 +50,7 @@ class Advice:
     param_version: str
     reason: dict[str, Any] = field(default_factory=dict)
     preset: str | None = None
-    """供暖时希望锅炉处于的预设（normal / energy_saving）；None 表示不指定。"""
+    """供暖时希望锅炉处于的预设（normal）；None 表示不指定。"""
 
     def as_dict(self) -> dict[str, Any]:
         data = asdict(self)

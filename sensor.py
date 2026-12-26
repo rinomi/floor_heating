@@ -1,4 +1,4 @@
-"""传感器：运行状态、心跳、室温、目标、建议、积分、执行结果、参数版本、报告等（FR-15）。"""
+"""传感器：运行状态、心跳、室温、目标、建议、执行结果、热模型状态、报告等（FR-15，v0.3 精简版）。"""
 
 from __future__ import annotations
 
@@ -60,7 +60,7 @@ def _status_attrs(rt: FloorHeatingRuntime) -> dict[str, Any]:
         "alerts": rt.view.get("alerts"),
         "boiler": boiler.describe() if boiler else None,
         "t_out": rt.view.get("t_out"),
-        "forecast_2h": rt.view.get("forecast_2h"),
+        "forecast_12h_range": rt.view.get("forecast_12h_range"),
     }
 
 
@@ -72,26 +72,32 @@ def _target_attrs(rt: FloorHeatingRuntime) -> dict[str, Any]:
         "mode": c.target.mode_label,
         "preheat_at": c.target.preheat_at.isoformat() if c.target.preheat_at else None,
         "window_reason": c.window_reason,
-        "integral_note": c.integral_note,
-        "curve_part": round(c.curve_part, 2),
+        "safety_override": c.safety_override,
     }
 
 
 def _thermal_attrs(rt: FloorHeatingRuntime) -> dict[str, Any]:
-    """FR-20/21：建议与本周期实际选用的策略分开显示。"""
+    """FR-20/21 纯热模型状态、在线偏差补偿 d、12h 规划与近期在线评估。"""
     view = rt.view.get("thermal") or {}
     th = rt.store.data.get("thermal") or {}
     return {
-        "note": "状态值为按 P-10 开始预热的到点室温估算；selected 表示本周期选择模型建议，不代表锅炉已执行",
-        "selected": view.get("selected", False),
+        "ready": rt.view.get("authorized", False),
         "decision": view.get("decision"),
-        "baseline": view.get("baseline"),
-        **(view.get("plan") or {}),
-        "model_state": view.get("state"),
+        "plan": view.get("plan"),
+        "model_state": view.get("state") or th.get("state"),
         "model": th.get("model"),
-        "readiness": th.get("readiness"),
+        "last_update": th.get("last_update"),
         "last_test": th.get("last_test"),
+        "recent_tests": (th.get("tests") or [])[-7:],
     }
+
+
+def _thermal_value(rt: FloorHeatingRuntime) -> float | None:
+    plan = (rt.view.get("thermal") or {}).get("plan") or {}
+    val = plan.get("pred_at_arrival")
+    if val is None:
+        val = plan.get("pred_4h")
+    return _round(val)
 
 
 def _round(value: float | None, digits: int = 2) -> float | None:
@@ -142,15 +148,6 @@ SENSORS: tuple[FHSensorDescription, ...] = (
         attrs_fn=lambda rt: {"advice": rt.last_advice.as_dict()} if rt.last_advice else {},
     ),
     FHSensorDescription(
-        key="integral", native_unit_of_measurement=UnitOfTemperature.CELSIUS,
-        state_class=SensorStateClass.MEASUREMENT,
-        value_fn=lambda rt: round(rt.control.integral, 3),
-    ),
-    FHSensorDescription(
-        key="outdoor_effective", **TEMP,
-        value_fn=lambda rt: _round(_cycle(rt).t_out_eff) if _cycle(rt) else None,
-    ),
-    FHSensorDescription(
         key="last_execution",
         value_fn=lambda rt: rt.exec_label(),
         attrs_fn=lambda rt: rt.last_execution.as_dict() if rt.last_execution else {},
@@ -162,11 +159,6 @@ SENSORS: tuple[FHSensorDescription, ...] = (
             {k: v.get(k) for k in ("version", "at", "source", "changes", "reason")}
             for v in rt.store.param_versions[-10:]
         ]},
-    ),
-    FHSensorDescription(
-        key="takeover", entity_category=EntityCategory.DIAGNOSTIC,
-        value_fn=lambda rt: (rt.store.data.get("takeover") or {}).get("status", "waiting"),
-        attrs_fn=lambda rt: rt.store.data.get("takeover") or {},
     ),
     FHSensorDescription(
         key="writes_24h", state_class=SensorStateClass.MEASUREMENT, entity_category=EntityCategory.DIAGNOSTIC,
@@ -184,8 +176,8 @@ SENSORS: tuple[FHSensorDescription, ...] = (
         value_fn=lambda rt: (rt.report.get("error") or "—")[:250],
     ),
     FHSensorDescription(
-        key="thermal_shadow", **TEMP,
-        value_fn=lambda rt: ((rt.view.get("thermal") or {}).get("plan") or {}).get("room_at_arrival_existing"),
+        key="thermal_model", **TEMP,
+        value_fn=_thermal_value,
         attrs_fn=_thermal_attrs,
     ),
     FHSensorDescription(

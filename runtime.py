@@ -1,21 +1,23 @@
-"""集成运行时：调度、读取输入、控制周期、闸门执行、恢复、告警与记录。
+"""集成运行时：调度、读取输入、纯热模型控制周期、闸门执行、恢复、告警与记录（v0.3）。
 
 算法在 core/ 中，本模块只负责与 HA 交互。唯一的锅炉写入口是 `_async_execute`，
-且只调用白名单内的 climate 服务（D-10、D-22）。
+且只调用白名单内的 climate 服务（D-10、D-22）。已彻底移除旧气候补偿曲线与双轨回退。
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
+from collections import deque
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import date, datetime, timedelta
 from typing import Any
 
 from homeassistant.components import logbook, persistent_notification
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import CALLBACK_TYPE, Context, Event, EventStateChangedData, HomeAssistant, State, callback
-from homeassistant.exceptions import ConfigEntryNotReady, ServiceValidationError
+from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.event import (
@@ -33,20 +35,14 @@ from .const import (
     BURNER_FAULT_STATES,
     CONF_AWAY_END,
     CONF_AWAY_START,
-    CONF_BASE_PRESET,
     CONF_BURNER,
-    CONF_CALIBRATION_END,
-    CONF_CALIBRATION_START,
     CONF_CLIMATE,
-    CONF_ECO_STAGE,
-    CONF_ILLUMINANCE,
     CONF_NOTIFY,
     CONF_OUTDOOR,
     CONF_OUTDOOR_STOP,
     CONF_PARAMS,
     CONF_PARAMS_MIGRATION,
     CONF_ROOM_SENSORS,
-    CONF_SETPOINT_ECO,
     CONF_SETPOINT_NORMAL,
     CONF_SLEEP_END,
     CONF_SLEEP_START,
@@ -54,6 +50,7 @@ from .const import (
     CONF_WINDOW,
     CONF_WORKDAY,
     DAILY_ANALYSIS_TIME,
+    DAY_SWITCHES,
     DOMAIN,
     EVENT_ADVICE,
     EVENT_ALERT,
@@ -73,20 +70,26 @@ from .const import (
     STATUS_RUNNING,
     STATUS_SEASON_OFF,
     STATUS_WAITING_CONFIG,
-    DAY_SWITCHES,
-    SOURCE_ANALYSIS,
-    SWITCH_ANALYSIS,
+    STOP_MODE_DEFAULTS,
     SWITCH_AWAY_TODAY,
     SWITCH_HOME_TODAY,
     SWITCH_LABELS,
     SWITCH_LEGACY,
     SWITCH_MANUAL,
-    SWITCH_MODEL,
+    SWITCH_MODEL_UPDATE,
     SWITCH_SEASON,
-    STOP_MODE_DEFAULTS,
     WORKDAY_INTEGRATIONS,
 )
-from .core.control import CYCLE_MINUTES, ControlState, CycleInputs, CycleResult, fallback_advice, run_cycle
+from .core import thermal
+from .core.control import (
+    CYCLE_MINUTES,
+    ControlState,
+    CycleInputs,
+    CycleResult,
+    detect_window,
+    fallback_advice,
+    run_cycle,
+)
 from .core.gate import (
     ActionKind,
     BoilerSnapshot,
@@ -94,17 +97,28 @@ from .core.gate import (
     GateContext,
     GateState,
     Preset,
-    WRITABLE_PRESETS,
     WriteAction,
     check_feedback,
     evaluate,
     flow_in_limits,
     record_outcome,
     record_write,
+    write_permit,
 )
 from .core.models import EXEC_STATUS_LABELS, Advice, ExecStatus, ExecutionResult
 from .core.monitor import LimitMonitor
-from .core.params import coerce_params, fallback_available, param_label, validate_params
+from .core.params import (
+    ADVICE_TIMEOUT_MIN,
+    FEEDBACK_TIMEOUT_MIN,
+    INPUT_STALE_MIN,
+    PREHEAT_LOOKAHEAD_H,
+    WEATHER_MAX_C,
+    WEATHER_MIN_C,
+    coerce_params,
+    fallback_available,
+    param_label,
+    validate_params,
+)
 from .core.recovery import restore_control_state, season_id
 from .core.room import (
     MASKED_NOTIFY,
@@ -115,10 +129,9 @@ from .core.room import (
     SensorReading,
     SensorStatus,
 )
-from .core import thermal
 from .core.schedule import ScheduleConfig, parse_time
 from .core.series import coverage, gaps, grid, resample, to_bool, to_float
-from .storage import FloorHeatingStore
+from .storage import FloorHeatingStore, ThermalHistoryStore
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -126,8 +139,9 @@ ALLOWED_SERVICES = ("set_hvac_mode", "set_temperature", "set_preset_mode")
 STARTUP_GRACE = timedelta(minutes=15)
 FORECAST_CACHE = timedelta(minutes=30)
 WORKDAY_CACHE = timedelta(hours=6)
+BURN_LOG_KEEP = timedelta(hours=3)
+PLAN_PREDICTION_INTERVAL = timedelta(minutes=30)
 MODE_LABELS = {"comfort": "舒适", "sleep": "睡眠", "away": "离家"}
-TARGET_KEYS = ("comfort_temp", "sleep_temp", "away_temp")
 
 
 def mode_label_cn(label: str | None) -> str:
@@ -143,6 +157,7 @@ class FloorHeatingRuntime:
         self.hass = hass
         self.entry = entry
         self.store = FloorHeatingStore(hass, entry.entry_id)
+        self.history_store = ThermalHistoryStore(hass, entry.entry_id)
         self.control = ControlState()
         self.gate = GateState()
         self.tracker = RoomSensorTracker(self.room_configs)
@@ -172,8 +187,9 @@ class FloorHeatingRuntime:
         self._last_valid_advice_at: datetime | None = None
         self._forecast: tuple[datetime, list[dict[str, Any]] | None] | None = None
         self._workday_cache: dict[date, tuple[datetime, bool | None]] = {}
-        self._bright_since: datetime | None = None
-        self._calibration_running = False
+        self._burn_log: deque[tuple[datetime, bool | None]] = deque()
+        self._last_plan_logged_at: datetime | None = None
+        self._model_bootstrap_tried = False
         self._migration_ready = True
         self.context = Context()
 
@@ -188,7 +204,6 @@ class FloorHeatingRuntime:
         return coerce_params(self.cfg.get(CONF_PARAMS))
 
     def stop_option(self, key: str) -> Any:
-        """D-27 停供方式选项；旧配置缺省时按默认开启。"""
         return self.cfg.get(key, STOP_MODE_DEFAULTS[key])
 
     @property
@@ -207,15 +222,6 @@ class FloorHeatingRuntime:
 
     def entity(self, key: str) -> str | None:
         return self.cfg.get(key) or None
-
-    def calibration_period(self) -> tuple[datetime | None, datetime | None]:
-        cfg = self.cfg
-
-        def ts(key: str) -> datetime | None:
-            value = cfg.get(key)
-            return dt_util.parse_datetime(value) if value else None
-
-        return ts(CONF_CALIBRATION_START), ts(CONF_CALIBRATION_END)
 
     def _state(self, key: str) -> State | None:
         entity_id = self.entity(key)
@@ -288,8 +294,7 @@ class FloorHeatingRuntime:
     def _analysis_timer(self, _now: datetime) -> None:
         from . import jobs
 
-        if not self.switch_on(SWITCH_ANALYSIS):
-            return
+        # 每天 06:30 固定汇总指标、归档 60 天特征库并评分；是否更新模型参数由 SWITCH_MODEL_UPDATE 控制
         self._spawn(jobs.async_daily_analysis(self, scheduled=True), "analysis")
 
     def _subscribe_entities(self) -> None:
@@ -301,8 +306,7 @@ class FloorHeatingRuntime:
             self._entity_unsubs.append(
                 async_track_state_change_event(self.hass, rooms, self._room_changed)
             )
-        boiler = [e for e in (self.entity(CONF_CLIMATE), self.entity(CONF_SETPOINT_NORMAL),
-                              self.entity(CONF_SETPOINT_ECO)) if e]
+        boiler = [e for e in (self.entity(CONF_CLIMATE), self.entity(CONF_SETPOINT_NORMAL)) if e]
         self._entity_unsubs.append(
             async_track_state_change_event(self.hass, boiler, self._boiler_changed)
         )
@@ -310,10 +314,27 @@ class FloorHeatingRuntime:
             self._entity_unsubs.append(
                 async_track_state_change_event(self.hass, [burner], self._burner_changed)
             )
-        if lux := self.entity(CONF_ILLUMINANCE):
-            self._entity_unsubs.append(
-                async_track_state_change_event(self.hass, [lux], self._illuminance_changed)
-            )
+            st = self.hass.states.get(burner)
+            if st is not None:
+                self._record_burner_sample(dt_util.now(), self._is_burning_state(st.state))
+
+    @staticmethod
+    def _is_burning_state(state: str | None) -> bool | None:
+        if state is None or state in ("unavailable", "unknown"):
+            return None
+        return state in BURNER_BURNING_STATES
+
+    def _record_burner_sample(self, at: datetime, burning: bool | None) -> None:
+        if self._burn_log and self._burn_log[-1][1] == burning and at >= self._burn_log[-1][0]:
+            return
+        self._burn_log.append((at, burning))
+        cutoff = at - BURN_LOG_KEEP
+        while len(self._burn_log) >= 2 and self._burn_log[1][0] < cutoff:
+            self._burn_log.popleft()
+
+    def _burn_fraction_between(self, start: datetime, end: datetime) -> float | None:
+        """计算 [start, end) 区间内精准采暖燃烧时长占比，消除 10 分钟瞬时采样混叠。"""
+        return thermal.burn_fraction_interval(list(self._burn_log), start, end)
 
     @callback
     def _room_changed(self, event: Event[EventStateChangedData]) -> None:
@@ -329,8 +350,10 @@ class FloorHeatingRuntime:
 
     @callback
     def _burner_changed(self, event: Event[EventStateChangedData]) -> None:
-        """燃烧保护推迟停供期间，本段燃烧结束即重新评估，不等下一个周期。"""
+        """记录精确燃烧起止时间；燃烧保护推迟停供期间，本段燃烧结束即重新评估。"""
         new = event.data["new_state"]
+        now = dt_util.now()
+        self._record_burner_sample(now, self._is_burning_state(new.state if new else None))
         if (
             self.gate.burn_defer_since is not None
             and not self.gate.pending
@@ -354,11 +377,11 @@ class FloorHeatingRuntime:
     # ---------------------------------------------------------------- 内置开关
 
     def _seed_switches(self, *, final: bool) -> bool:
-        """首次启用内置开关时继承旧版外部 helper 的状态；读不到则保持关闭。返回是否写入。
-
-        启动早期 helper 可能尚未加载，非 final 时遇到读不到的旧实体先不写入，等 HA 启动完成再试。
-        """
         if isinstance(self.store.data.get("switches"), dict):
+            # 清理已废弃的 model_control 键
+            if "model_control" in self.store.data["switches"]:
+                self.store.data["switches"].pop("model_control", None)
+                return True
             return False
         today = dt_util.now().date().isoformat()
         seeded: dict[str, Any] = {}
@@ -378,43 +401,12 @@ class FloorHeatingRuntime:
     def switch_on(self, key: str) -> bool:
         value = (self.store.data.get("switches") or {}).get(key)
         if key in DAY_SWITCHES:
-            # 只对当天有效，零点自动失效
             return value == dt_util.now().date().isoformat()
-        if key == SWITCH_ANALYSIS:
-            # 默认打开
+        if key == SWITCH_MODEL_UPDATE:
             return value is not False
         return value is True
 
-    def model_blocker(self, now: datetime) -> str | None:
-        from .jobs import THERMAL_PROTOCOL
-
-        if not self.switch_on(SWITCH_ANALYSIS):
-            return "请先开启每日分析与自动调参"
-        th = self.store.data.get("thermal") or {}
-        last = th.get("last_test") or {}
-        if (th.get("protocol") != THERMAL_PROTOCOL or last.get("protocol") != THERMAL_PROTOCOL
-                or (th.get("readiness") or {}).get("ready") is not True):
-            return "热模型盲测尚未达标或最近一次分析未成功"
-        stamp = (th.get("model") or {}).get("fitted_at")
-        fitted = dt_util.parse_datetime(stamp) if isinstance(stamp, str) else None
-        if (not fitted or fitted.tzinfo is None or not timedelta(0) <= now - fitted <= timedelta(hours=26)
-                or last.get("day") != (fitted.date() - timedelta(days=1)).isoformat()):
-            return "热模型已过期或评分日期不匹配"
-        return None
-
-    def disable_invalid_model(self, now: datetime, reason: str | None = None) -> None:
-        if not self.switch_on(SWITCH_MODEL):
-            return
-        reason = reason or self.model_blocker(now)
-        if reason:
-            self.store.data["switches"][SWITCH_MODEL] = False
-            msg = f"{reason}；已关闭热模型调控，恢复原策略。重新启用需手动确认。"
-            self._record(now, EVENT_SWITCH, msg, {"switch": SWITCH_MODEL, "on": False})
-            self._notify_once("model_disabled", "热模型调控已关闭", msg)
-
     async def async_set_switch(self, key: str, on: bool) -> None:
-        if key == SWITCH_MODEL and on and (reason := self.model_blocker(dt_util.now())):
-            raise ServiceValidationError(reason)
         was = self.switch_on(key)
         switches = self.store.data.get("switches")
         if not isinstance(switches, dict):
@@ -429,8 +421,6 @@ class FloorHeatingRuntime:
                 switches[other] = None
         else:
             switches[key] = on
-        if key == SWITCH_ANALYSIS and not on:
-            self.disable_invalid_model(now)
         if (key == SWITCH_MANUAL and on) or (key == SWITCH_SEASON and not on):
             self._invalidate_observations()
         if error := await self.store.async_save(stamp=False):
@@ -442,18 +432,12 @@ class FloorHeatingRuntime:
             self._record(now, EVENT_SWITCH, f"{SWITCH_LABELS[key]}{'开启' if on else '关闭'}",
                          {"switch": key, "on": on}, logbook_entry=False)
             if key == SWITCH_SEASON and on:
-                # FR-12：采暖季重新开启时执行恢复
                 if self.recovered:
                     self._spawn(self.async_recover("采暖季重新开启"), "recover")
             else:
                 if key == SWITCH_SEASON:
                     self.limit_monitor.reset()
                 self._spawn(self.async_run_cycle(), "cycle")
-        self._dispatch()
-
-    @callback
-    def _illuminance_changed(self, event: Event[EventStateChangedData]) -> None:
-        self._update_bright(dt_util.now())
         self._dispatch()
 
     async def async_options_updated(self) -> None:
@@ -483,17 +467,23 @@ class FloorHeatingRuntime:
         changes = {k: [old.get(k), value] for k, value in new.items() if old.get(k) != value}
         if changes and not self.store.latest_params():
             self.store.add_param_version(now, old, "initial", {}, "升级前参数")
-        self.param_version = self.store.add_param_version(now, new, "migration", changes, "v2 配置一次性升级")
-        self._record(now, EVENT_PARAMS, f"参数版本 {self.param_version}：完成 v2 配置升级",
+        self.param_version = self.store.add_param_version(
+            now, new, "migration", changes, "v3 纯热模型架构升级与参数精简"
+        )
+        self._record(now, EVENT_PARAMS, f"参数版本 {self.param_version}：完成 v3 纯热模型升级",
                      {"version": self.param_version, "source": "migration", "changes": changes})
         self.store.data[CONF_PARAMS_MIGRATION] = True
+        # 清理旧版残留键（不再使用）
+        for stale_key in ("takeover", "cooling_k", "target_changes", "params_migration_v2"):
+            self.store.data.pop(stale_key, None)
         if error := await self.store.async_save(stamp=False):
             self._migration_ready = False
             self._alert("migration_error", f"升级记录保存失败，自动下发已暂停；请修复存储后重载：{error}", "config")
             return
         persistent_notification.async_dismiss(self.hass, f"{DOMAIN}_{self.entry.entry_id}_migration_error")
-        details = "；".join(f"{param_label(k)} {v[0]} → {v[1]}" for k, v in changes.items()) or "参数值无变化"
-        self._notify_once("params_migrated", "参数已升级", f"已记录参数版本 {self.param_version}：{details}。")
+        details = "；".join(f"{param_label(k)} {v[0]} → {v[1]}" for k, v in changes.items()) or "有效参数保持不变"
+        self._notify_once("params_migrated", "已升级至纯热模型架构（v0.3）",
+                          f"已记录参数版本 {self.param_version}（{details}），已移除旧气候补偿曲线与冗余参数。")
 
     async def _record_param_change(
         self, now: datetime, old: dict[str, float], new: dict[str, float], source: str, reason: str
@@ -505,49 +495,10 @@ class FloorHeatingRuntime:
         text = "；".join(f"{param_label(k)} {v[0]} → {v[1]}" for k, v in changes.items())
         self._record(now, EVENT_PARAMS, f"参数版本 {self.param_version}（{source}）：{text}",
                      {"version": self.param_version, "source": source, "changes": changes, "reason": reason})
-        if any(k in changes for k in TARGET_KEYS):
-            self.store.data.setdefault("target_changes", []).append(now.isoformat())
-            del self.store.data["target_changes"][:-50]
-            msg = "目标室温已修改：出水温度会通过目标平移立即响应，但积分预计需数小时到一天重新修正，期间可能偏冷或过冲。该日期将在每日分析中标记为过渡期，不计入调参依据。"
-            base = self._params_at_curve_fit()
-            if base:
-                drift = max(abs(new[k] - base.get(k, new[k])) for k in TARGET_KEYS)
-                if drift > new["target_change_notice"]:
-                    msg += f"\n\n与当前曲线参数形成时相比，目标累计变化 {drift:.1f}°C 已超过 P-14，建议重新评估曲线参数。"
-            self._notify_once("target_change", "目标室温已修改", msg)
         if not fallback_available(new):
-            self._alert("fallback_unavailable", "当前出水上下限不包含 45°C，FR-09 异常回退不可用。", "config")
+            self._alert("fallback_unavailable", "当前出水上下限不包含 45°C，FR-09 失联保底不可用。", "config")
         else:
             self._resolve("fallback_unavailable")
-
-    def _params_at_curve_fit(self) -> dict[str, float] | None:
-        for v in reversed(self.store.param_versions):
-            if v.get("source") in ("calibration", SOURCE_ANALYSIS, "initial", "migration"):
-                return v.get("params")
-        return None
-
-    def tuning_baseline(self) -> dict[str, float]:
-        """最近一次非每日分析产生的参数（用户手动设定或初始校准），作为自动调参累计上限的基准。"""
-        for version in reversed(self.store.param_versions):
-            if version.get("source") != SOURCE_ANALYSIS:
-                return dict(version["params"])
-        return dict(self.params)
-
-    async def async_apply_params(self, new: dict[str, float], source: str, reason: str) -> list[str]:
-        """由初始校准或每日分析修改参数；返回校验错误。"""
-        new = coerce_params(new)
-        errors = validate_params(new)
-        if errors:
-            return errors
-        now = dt_util.now()
-        old = self.params
-        self._known_params = new
-        await self._record_param_change(now, old, new, source, reason)
-        self.hass.config_entries.async_update_entry(
-            self.entry, options={**self.entry.options, CONF_PARAMS: new}
-        )
-        await self._save(now)
-        return []
 
     # ---------------------------------------------------------------- 记录与通知
 
@@ -576,7 +527,6 @@ class FloorHeatingRuntime:
         )
 
     def _alert(self, key: str, message: str, category: str = "cycle") -> None:
-        """持续告警去重；恢复时通知一次（_resolve）。"""
         if self._alerts.get(key, (None, None))[1] == message:
             return
         first = key not in self._alerts
@@ -611,7 +561,6 @@ class FloorHeatingRuntime:
         self._send_notify(f"{NAME}：{title}", message if notify_message is None else notify_message)
 
     def _skip(self, now: datetime, reason: str) -> None:
-        """跳过原因写事件；logbook 只在原因变化时写一行，避免刷屏。"""
         changed = reason != self._last_skip
         self._last_skip = reason
         self._record(now, EVENT_SKIP, f"跳过：{reason}", {"reason": reason}, logbook_entry=changed)
@@ -638,9 +587,8 @@ class FloorHeatingRuntime:
             }
             outcome = restore_control_state(snapshot if data.get("saved_at") else None, now, season_id(now))
             self.control = outcome.state
-            # 写入记录、开停时间跨重启保留，保证 D-22 限频不被重启绕过
             self.gate = GateState.from_dict(data.get("gate"))
-            lines.append(f"控制状态：{outcome.rule}，积分 {self.control.integral:.2f}°C")
+            lines.append(f"控制状态：{outcome.rule}")
             if self.store.load_error:
                 lines.append(self.store.load_error)
                 self._alert("store_error", self.store.load_error, "store")
@@ -665,7 +613,68 @@ class FloorHeatingRuntime:
         self._recovered_at = now
         self._last_valid_advice_at = None
         await self._save(now)
+
+        # 若已有有效 rc2_v1 模型，用最近历史回放观测器；否则后台尝试从 Recorder 自动建立首个模型
+        if self._valid_model() is not None:
+            await self._replay_observer(now)
+        elif not self._model_bootstrap_tried:
+            from .jobs import async_ensure_thermal_model
+
+            self._model_bootstrap_tried = True
+            self._spawn(async_ensure_thermal_model(self), "bootstrap_model")
+
         await self.async_run_cycle()
+
+    async def _replay_observer(self, now: datetime) -> None:
+        """停机恢复后，用最近 24 小时 Recorder 历史回放观测器，精准重建 (Tf, Tr, d)。"""
+        model = self._valid_model()
+        if not model:
+            return
+        try:
+            start = (now - timedelta(hours=24)).replace(minute=(now.minute // 5) * 5, second=0, microsecond=0)
+            end = now.replace(minute=(now.minute // 5) * 5, second=0, microsecond=0)
+            climate = self.entity(CONF_CLIMATE)
+            normal = self.entity(CONF_SETPOINT_NORMAL)
+            burner = self.entity(CONF_BURNER)
+            weather = self.entity(CONF_WEATHER)
+            ids = [c.entity_id for c in self.room_configs if c.role == ROLE_CONTROL]
+            ids += [e for e in (self.entity(CONF_OUTDOOR), normal, burner) if e]
+            states = await history.async_states(self.hass, ids, start, end)
+            if with_attrs := [e for e in (climate, weather) if e]:
+                states.update(await history.async_states(self.hass, with_attrs, start, end, attributes=True))
+            rooms = {
+                c.entity_id: (c.weight, history.to_series(states.get(c.entity_id, [])))
+                for c in self.room_configs if c.role == ROLE_CONTROL and c.weight > 0
+            }
+            preset_series = [
+                (t, RINNAI_PRESETS.get(v, v))
+                for t, v in (history.to_series(states.get(climate, []), "preset_mode") if climate else [])
+            ]
+            data = thermal.build_data(
+                start, end, rooms,
+                history.to_series(states.get(self.entity(CONF_OUTDOOR), [])),
+                history.to_series(states.get(climate, [])) if climate else [],
+                preset_series,
+                history.to_series(states.get(normal, [])) if normal else [],
+                cloud=(history.cloud_series(states.get(weather, [])) if weather else None),
+                burner=(history.to_series(states.get(burner, [])) if burner else None),
+                burning_states=BURNER_BURNING_STATES,
+            )
+            if data is None or thermal.initial_room(data) is None:
+                return
+            p = tuple(float(model["params"][k]) for k in thermal.NAMES)
+            tr0 = thermal.initial_room(data)
+            assert tr0 is not None
+            x, d_est = await self.hass.async_add_executor_job(
+                thermal.observe, p, (tr0 + 4.0, tr0), thermal.with_duty(data, model.get("duty"))
+            )
+            self.store.data.setdefault("thermal", {})["state"] = {
+                "at": end.isoformat(),
+                "x": [round(x[0], 4), round(x[1], 4)],
+                "d": round(d_est, 5),
+            }
+        except Exception:  # noqa: BLE001
+            _LOGGER.debug("停机恢复回放热模型观测器失败，将从当前室温重新初始化", exc_info=True)
 
     async def _coverage_since(self, saved_at: datetime | None, now: datetime) -> list[str]:
         if saved_at is None:
@@ -700,7 +709,7 @@ class FloorHeatingRuntime:
         ids = [c.entity_id for c in self.room_configs]
         try:
             states = await history.async_states(self.hass, ids, now - timedelta(minutes=30), now)
-        except Exception:  # noqa: BLE001 - 历史不足时等待新鲜输入
+        except Exception:  # noqa: BLE001
             _LOGGER.warning("读取最近 30 分钟室温历史失败，等待新鲜数据")
             states = {}
         for entity_id, items in states.items():
@@ -724,22 +733,40 @@ class FloorHeatingRuntime:
         lines.append(f"参数版本 {self.param_version}")
         self._known_params = current
         if not fallback_available(current):
-            self._alert("fallback_unavailable", "当前出水上下限不包含 45°C，FR-09 异常回退不可用。", "config")
+            self._alert("fallback_unavailable", "当前出水上下限不包含 45°C，FR-09 失联保底不可用。", "config")
 
     def _missed_analysis(self, now: datetime, lines: list[str]) -> None:
-        if not self.switch_on(SWITCH_ANALYSIS):
-            return
         last = self.store.data.get("last_analysis_day")
         hour, minute = DAILY_ANALYSIS_TIME
         due = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
         if now >= due and last != now.date().isoformat() and self.store.data.get("saved_at"):
             saved = dt_util.parse_datetime(self.store.data["saved_at"])
             if saved and saved < due:
-                msg = "停机期间错过了今天 06:30 的每日分析，本次不补做调参；可在界面手动运行分析。"
+                msg = "停机期间错过了今天 06:30 的每日分析与模型更新；可在界面按「运行每日分析」手动补跑。"
                 lines.append(msg)
                 self._notify_once("missed_analysis", "错过每日分析", msg)
 
-    # ---------------------------------------------------------------- 输入
+    # ---------------------------------------------------------------- 输入与热模型授权
+
+    def _valid_model(self) -> dict[str, Any] | None:
+        th = self.store.data.get("thermal") or {}
+        model = th.get("model")
+        if not isinstance(model, dict) or model.get("protocol") != thermal.PROTOCOL:
+            return None
+        raw_p = model.get("params")
+        if not isinstance(raw_p, dict):
+            return None
+        try:
+            p = tuple(float(raw_p[k]) for k in thermal.NAMES)
+        except (KeyError, TypeError, ValueError):
+            return None
+        return model if thermal.params_valid(p) else None
+
+    def authorization(self, _now: datetime) -> tuple[bool, str]:
+        """无 FR-17 手动校准：有可用 2 状态 RC 热模型即可授权控制。"""
+        if self._valid_model() is not None:
+            return True, "热模型已就绪"
+        return False, "等待热模型首次拟合就绪（需至少 3 天历史数据）"
 
     def boiler_snapshot(self) -> BoilerSnapshot:
         st = self._state(CONF_CLIMATE)
@@ -753,31 +780,24 @@ class FloorHeatingRuntime:
         except ValueError:
             preset = None
         normal = self._state(CONF_SETPOINT_NORMAL)
-        eco = self._state(CONF_SETPOINT_ECO)
-        readback = {Preset.NORMAL: normal, Preset.ENERGY_SAVING: eco}.get(preset) if preset else None
+        normal_val = to_float(normal.state) if normal else None
+        readback_val = normal_val if preset is Preset.NORMAL else None
+        readback_at = normal.last_reported if (normal and preset is Preset.NORMAL) else None
         burner = self._state(CONF_BURNER)
         fault = burner is not None and burner.state in BURNER_FAULT_STATES
-        burning = None
-        if burner is not None and burner.state not in ("unavailable", "unknown"):
-            burning = burner.state in BURNER_BURNING_STATES
+        burning = self._is_burning_state(burner.state) if burner is not None else None
         return BoilerSnapshot(
             available=True,
             hvac_mode=hvac,
             preset=preset,
-            setpoint_readback=to_float(readback.state) if readback else None,
-            setpoint_reported_at=readback.last_reported if readback else None,
-            normal_setpoint_readback=to_float(normal.state) if normal else None,
+            setpoint_readback=readback_val,
+            setpoint_reported_at=readback_at,
+            normal_setpoint_readback=normal_val,
             fault=fault,
             mode_changed_at=st.last_changed,
-            eco_setpoint_readback=to_float(eco.state) if eco else None,
             burner_burning=burning,
             burner_since=burner.last_changed if burning else None,
         )
-
-    def _readback_entity(self, preset: Preset | None) -> str | None:
-        if preset is Preset.ENERGY_SAVING:
-            return self.entity(CONF_SETPOINT_ECO)
-        return self.entity(CONF_SETPOINT_NORMAL)
 
     def _sample_rooms(self, now: datetime) -> dict[str, SensorReading]:
         readings: dict[str, SensorReading] = {}
@@ -812,14 +832,14 @@ class FloorHeatingRuntime:
         value = to_float(st.state)
         if value is None:
             return None, f"室外温度为 {st.state}"
-        if not self.params["weather_min_c"] <= value <= self.params["weather_max_c"]:
-            return value, f"室外温度 {value}°C 超出合理范围（X-28～X-29）"
-        if now - st.last_reported > timedelta(minutes=self.params["input_stale_min"]):
-            return value, f"室外温度已超过 X-06 未上报（最后上报 {st.last_reported:%H:%M}）"
+        if not WEATHER_MIN_C <= value <= WEATHER_MAX_C:
+            return value, f"室外温度 {value}°C 超出合理范围（{WEATHER_MIN_C}～{WEATHER_MAX_C}°C）"
+        if now - st.last_reported > timedelta(minutes=INPUT_STALE_MIN):
+            return value, f"室外温度已超过 {INPUT_STALE_MIN} 分钟未上报（最后上报 {st.last_reported:%H:%M}）"
         return value, None
 
-    async def _forecast_2h(self, now: datetime) -> list[float]:
-        """未来 2 小时内的逐小时预报温度；获取失败或越界的点忽略（只记日志）。"""
+    async def _forecast_hourly(self, now: datetime) -> list[dict[str, Any]]:
+        """获取未来 12~24 小时逐小时天气预报（30 分钟缓存）；失败返回空列表，模型自动退化为当前值不变。"""
         weather = self.entity(CONF_WEATHER)
         if not weather:
             return []
@@ -831,20 +851,12 @@ class FloorHeatingRuntime:
                     blocking=True, target={"entity_id": weather}, return_response=True,
                 )
                 items = (resp or {}).get(weather, {}).get("forecast")
-            except Exception as err:  # noqa: BLE001 - 预报缺失时用当前值
-                _LOGGER.debug("获取逐小时预报失败：%s", err)
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.debug("获取逐小时天气预报失败：%s", err)
             self._forecast = (now, items)
-        temps = []
-        for item in self._forecast[1] or []:
-            at = dt_util.parse_datetime(str(item.get("datetime", "")))
-            t = to_float(item.get("temperature"))
-            if (at and t is not None and now < at <= now + timedelta(hours=2)
-                    and self.params["weather_min_c"] <= t <= self.params["weather_max_c"]):
-                temps.append(t)
-        return temps
+        return list(self._forecast[1] or ())
 
     async def _workday_fn(self, now: datetime) -> Callable[[date], bool | None]:
-        """今天用工作日实体状态；其他日期调用其所属集成（cn_workday / workday）的 check_date；未知时不进入离家模式。"""
         entity_id = self.entity(CONF_WORKDAY)
         result: dict[date, bool | None] = {}
         if entity_id:
@@ -853,8 +865,7 @@ class FloorHeatingRuntime:
             today = now.date()
             st = self.hass.states.get(entity_id)
             result[today] = to_bool(st.state) if st else None
-            horizon_h = 12 if (self.store.data.get("thermal") or {}).get("model") else self.params["preheat_lookahead_h"]
-            horizon = (now + timedelta(hours=horizon_h)).date()
+            horizon = (now + timedelta(hours=PREHEAT_LOOKAHEAD_H)).date()
             day = today + timedelta(days=1)
             while day <= horizon:
                 cached = self._workday_cache.get(day)
@@ -869,56 +880,11 @@ class FloorHeatingRuntime:
                     except Exception as err:  # noqa: BLE001
                         _LOGGER.debug("workday.check_date 失败：%s", err)
                     cached = (now, value if isinstance(value, bool) else None)
-                    # 查询失败不缓存，下个周期重试
                     if cached[1] is not None:
                         self._workday_cache[day] = cached
                 result[day] = cached[1]
                 day += timedelta(days=1)
         return lambda d: result.get(d)
-
-    def _update_bright(self, now: datetime) -> bool:
-        """FR-19：白天照度持续达到阈值视为「可能有日照」，仅作标记。"""
-        params = self.params
-        st = self._state(CONF_ILLUMINANCE)
-        sun = self.hass.states.get("sun.sun")
-        day = sun.state == "above_horizon" if sun else 7 <= now.hour < 17
-        lux = to_float(st.state) if st else None
-        if lux is not None and day and lux >= params["bright_lux"]:
-            self._bright_since = self._bright_since or now
-        else:
-            self._bright_since = None
-        bright = self._bright_since is not None and now - self._bright_since >= timedelta(
-            minutes=params["bright_min_minutes"])
-        self.view["sunlight"] = bright if lux is not None else None
-        return bright
-
-    # ---------------------------------------------------------------- 授权（FR-17）
-
-    def authorization(self, now: datetime) -> tuple[bool, str]:
-        takeover = self.store.data.get("takeover") or {}
-        if takeover.get("season_id") != season_id(now) or takeover.get("status") != "active":
-            if self._calibration_running:
-                return False, "正在校验手动基线时段"
-            if takeover.get("season_id") == season_id(now) and takeover.get("status") == "failed":
-                return False, "初始校准未通过：" + "；".join(takeover.get("reasons", []))
-            if None in self.calibration_period():
-                return False, "等待选择手动采暖基线时段（FR-17）"
-            return False, "等待初始校准"
-        return True, "已接管"
-
-    def _maybe_calibrate(self, now: datetime) -> None:
-        takeover = self.store.data.get("takeover") or {}
-        start, end = self.calibration_period()
-        if start is None or end is None or self._calibration_running:
-            return
-        period = f"{start.isoformat()}~{end.isoformat()}"
-        if takeover.get("season_id") == season_id(now) and (
-            takeover.get("status") == "active" or takeover.get("period") == period
-        ):
-            return
-        from .jobs import async_calibrate
-
-        self._spawn(async_calibrate(self), "calibration")
 
     # ---------------------------------------------------------------- 控制周期（FR-07）
 
@@ -931,7 +897,7 @@ class FloorHeatingRuntime:
         async with self._cycle_lock:
             try:
                 await self._cycle()
-            except Exception as err:  # noqa: BLE001 - 不让异常静默吞掉控制故障
+            except Exception as err:  # noqa: BLE001
                 _LOGGER.exception("控制周期异常")
                 self.status = STATUS_PAUSED_FAULT
                 self._alert("cycle_error", f"控制周期异常：{err}", "internal")
@@ -939,14 +905,100 @@ class FloorHeatingRuntime:
                 return
             self._resolve("cycle_error")
 
+    def _build_policy(
+        self,
+        now: datetime,
+        room: float,
+        t_out: float,
+        boiler: BoilerSnapshot,
+        hourly: list[dict[str, Any]],
+        *,
+        frozen_obs: bool,
+    ) -> tuple[thermal.ThermalPolicy, dict[str, Any]] | None:
+        """推进 5 分钟精度观测器（使用真实累计燃烧占比）并构建 ThermalPolicy。"""
+        model = self._valid_model()
+        if not model:
+            return None
+        th = self.store.data.setdefault("thermal", {})
+        p = tuple(float(model["params"][k]) for k in thermal.NAMES)
+        duty = model.get("duty")
+        weather = self._state(CONF_WEATHER)
+        cloud = to_float(weather.attributes.get("cloud_coverage")) if weather else None
+        if cloud is None and weather is not None:
+            cloud = thermal.CONDITION_CLOUD_MAP.get(weather.state.lower())
+
+        state = th.get("state") or {}
+        at = dt_util.parse_datetime(state["at"]) if state.get("at") else None
+        raw_x = state.get("x")
+        if (
+            at is None
+            or not timedelta(0) <= now - at <= timedelta(hours=2)
+            or not isinstance(raw_x, list)
+            or len(raw_x) != 2
+        ):
+            x: tuple[float, float] = (room, room)
+            d_est = 0.0
+            at = now
+        else:
+            x = (float(raw_x[0]), float(raw_x[1]))
+            d_est = float(state.get("d", 0.0))
+            steps = int((now - at) / thermal.GRID_STEP)
+            if steps > 0:
+                for step_i in range(steps):
+                    s0 = at + thermal.GRID_STEP * step_i
+                    s1 = s0 + thermal.GRID_STEP
+                    bf = self._burn_fraction_between(s0, s1)
+                    if bf is None and boiler.burner_burning is not None:
+                        bf = float(boiler.burner_burning)
+                    heat = thermal.heat_now(
+                        boiler.hvac_mode if not boiler.stopped else None,
+                        str(boiler.preset) if boiler.preset else None,
+                        boiler.setpoint_readback or boiler.normal_setpoint_readback,
+                        duty, bf,
+                    )
+                    # 最后一步应用最新实测室温纠偏
+                    if step_i == steps - 1:
+                        x, d_est = thermal.correct_observer(x, d_est, room, frozen=frozen_obs)
+                    sol = thermal.sunlit(s0, cloud)
+                    x = thermal.step(p, x, heat[0], heat[1], t_out, sol, d_est)
+                at += thermal.GRID_STEP * steps
+            # 短于 5 分钟的同周期重评（如燃烧事件触发）不重复校正观测器，避免同一室温反复拉偏 d_est
+
+        x = (
+            min(max(x[0], thermal.STATE_MIN), thermal.STATE_MAX),
+            min(max(x[1], thermal.STATE_MIN), thermal.STATE_MAX),
+        )
+        d_est = min(max(d_est, -thermal.D_LIMIT), thermal.D_LIMIT)
+        th["state"] = {
+            "at": at.isoformat(),
+            "x": [round(x[0], 4), round(x[1], 4)],
+            "d": round(d_est, 5),
+        }
+
+        t_seq, s_seq = thermal.build_forecast_sequences(
+            now, t_out, cloud, hourly, thermal.PLAN_HORIZON_STEPS,
+            t_min=WEATHER_MIN_C, t_max=WEATHER_MAX_C,
+        )
+        policy = thermal.ThermalPolicy(
+            params=p,
+            state=x,
+            d_est=d_est,
+            duty=thermal.expected_duty(duty, "normal"),
+            t_out_seq=tuple(t_seq),
+            sol_seq=tuple(s_seq),
+            now=now,
+        )
+        obs_view = {"floor": round(x[0], 2), "room": round(x[1], 2), "d_est": round(d_est, 4)}
+        return policy, obs_view
+
     async def _cycle(self) -> None:
         now = dt_util.now()
         self.view["thermal"] = None
-        self.disable_invalid_model(now)
         params = self.params
         raised: set[str] = set()
         readings = self._sample_rooms(now)
-        self._update_bright(now)
+        if burner := self._state(CONF_BURNER):
+            self._record_burner_sample(now, self._is_burning_state(burner.state))
 
         if not self.recovered:
             self.status = STATUS_RECOVERING
@@ -955,7 +1007,7 @@ class FloorHeatingRuntime:
 
         errors = validate_params(params)
         if errors:
-            self._alert("invalid_params", "参数无效，自动下发已暂停： " + "；".join(errors), "config")
+            self._alert("invalid_params", "参数无效，自动下发已暂停：" + "；".join(errors), "config")
         else:
             self._resolve("invalid_params")
         if errors or not self._migration_ready:
@@ -970,38 +1022,33 @@ class FloorHeatingRuntime:
             self._skip(now, "采暖季总控关闭")
             return self._finish(now, raised)
 
-        if self.switch_on(SWITCH_MANUAL):
-            self._invalidate_observations()
-            self.status = STATUS_MANUAL
-            self._skip(now, "暂停自动控制已开启，不介入")
-            return self._finish(now, raised)
-
         if self.gate.pending:
             self._check_pending(now)
 
         authorized, auth_note = self.authorization(now)
-        if not authorized:
-            self._maybe_calibrate(now)
+        manual_paused = self.switch_on(SWITCH_MANUAL)
 
         boiler = self.boiler_snapshot()
         heating = None if boiler.hvac_mode not in ("heat", "off") else not boiler.stopped
-        base_preset = self.stop_option(CONF_BASE_PRESET)
-        eco_enabled = bool(self.stop_option(CONF_ECO_STAGE)) and flow_in_limits(boiler.eco_setpoint_readback, params)
         confirmed_setpoint = None
         if (
             boiler.available
             and not boiler.fault
-            and boiler.preset in WRITABLE_PRESETS
+            and boiler.preset is Preset.NORMAL
             and boiler.setpoint_reported_at is not None
-            and timedelta(0) <= now - boiler.setpoint_reported_at <= timedelta(minutes=params["input_stale_min"])
+            and timedelta(0) <= now - boiler.setpoint_reported_at <= timedelta(minutes=INPUT_STALE_MIN)
             and not self.gate.pending
             and not self._last_failed()
             and flow_in_limits(boiler.setpoint_readback, params)
         ):
             confirmed_setpoint = boiler.setpoint_readback
+
         room_eval = self._evaluate_rooms(now, readings)
         t_out, out_reason = self._outdoor(now)
-        forecast = await self._forecast_2h(now)
+        hourly = await self._forecast_hourly(now)
+        fc_temps = [to_float(item.get("temperature")) for item in hourly[:12]]
+        fc_temps_valid = [t for t in fc_temps if t is not None and WEATHER_MIN_C <= t <= WEATHER_MAX_C]
+        fc_range = [round(min(fc_temps_valid), 1), round(max(fc_temps_valid), 1)] if fc_temps_valid else None
 
         warming = room_eval.room_temp is None and any(
             d.status is SensorStatus.WARMING_UP for d in room_eval.details if d.role == ROLE_CONTROL
@@ -1015,62 +1062,128 @@ class FloorHeatingRuntime:
             self._raise(raised, "room_low_confidence", "只剩一个有效室温传感器，可信度较低", notify=False)
 
         advice: Advice | None = None
-        cycle = None
-        if reason is None:
+        cycle: CycleResult | None = None
+
+        if reason is None and authorized:
             workday_fn = await self._workday_fn(now)
-            inputs = CycleInputs(
-                now=now,
-                room=room_eval.room_temp,
-                room_mask_changed=room_eval.mask_changed,
-                drop_10min=room_eval.drop_10min,
-                t_out=t_out,
-                forecast_2h=tuple(forecast),
-                window_sensor_open=self._bool(CONF_WINDOW) if self.entity(CONF_WINDOW) else None,
-                workday_fn=workday_fn,
-                home_today=self.switch_on(SWITCH_HOME_TODAY),
-                away_today=self.switch_on(SWITCH_AWAY_TODAY),
-                cooling_k=float(self.store.data.get("cooling_k") or params["cooling_k_default"]),
-                last_execution_failed=self._last_failed(),
-                rise_10min=room_eval.rise_10min,
-                drop_sensor=room_eval.drop_sensor,
-                rise_sensor=room_eval.rise_sensor,
-                confirmed_min_flow=heating is True and confirmed_setpoint == params["flow_min"],
-                boiler_heating=heating,
-                stop_feedback_pending=bool(
-                    self.gate.pending and self.gate.pending.get("kind") == ActionKind.HVAC_OFF
-                ),
-                eco_stage_enabled=eco_enabled,
-                base_preset=base_preset,
-                boiler_preset=str(boiler.preset) if boiler.preset else None,
+            window_sensor_open = self._bool(CONF_WINDOW) if self.entity(CONF_WINDOW) else None
+            # 先按与 run_cycle 一致的 detect_window 规则计算本轮开窗冻结，避免首周期漏冻结或与门窗传感器口径脱节
+            model_meta = self._valid_model()
+            b2_est = float(model_meta["params"]["b2"]) if model_meta else thermal.DEFAULT_PARAMS[3]
+            pre_freeze_until, _ = detect_window(
+                now,
+                window_sensor_open,
+                None if room_eval.mask_changed else room_eval.drop_10min,
+                room_eval.room_temp,
+                t_out,
+                b2_est,
+                params,
+                self.control.freeze_until,
+                None if room_eval.mask_changed else room_eval.rise_10min,
+                None if room_eval.mask_changed else room_eval.drop_sensor,
+                None if room_eval.mask_changed else room_eval.rise_sensor,
             )
-            cycle = run_cycle(inputs, self.control, params, self.schedule, self.param_version)
-            candidate = self._shadow_update(inputs, cycle, boiler)
-            if candidate and self.switch_on(SWITCH_MODEL) and authorized and not self.model_blocker(now) and not (
-                cycle.advice.reason["window"] or inputs.room_mask_changed
-                or not boiler.available or boiler.fault
-                or (not boiler.stopped and not flow_in_limits(boiler.setpoint_readback, params))
-                or (room_eval.confidence == "low" and sum(c.role == ROLE_CONTROL for c in self.room_configs) > 1)
-            ):
-                cycle = candidate
-                self.view["thermal"]["selected"] = True
-            if cycle.window_reason:
-                self._record(now, EVENT_SKIP, f"冻结积分至 {cycle.state.freeze_until:%H:%M}：{cycle.window_reason}",
-                             {"reason": cycle.window_reason})
-            self.control = cycle.state
-            advice = cycle.advice
-            self._last_valid_advice_at = now
-            self._record(now, EVENT_ADVICE, self._advice_text(advice), {"advice": advice.as_dict()},
-                         logbook_entry=False)
-            changes = self.limit_monitor.update(
-                now, cycle.target.target, room_eval.room_temp,
-                confirmed_setpoint, heating,
-                params, cycle.state.arrival_at,
+            currently_frozen = bool(
+                (pre_freeze_until is not None and pre_freeze_until > now)
+                or room_eval.mask_changed
             )
-            for ch in changes:
-                if ch.active:
-                    self._alert(ch.key, ch.message, "limit")
+            built = self._build_policy(
+                now, room_eval.room_temp, t_out, boiler, hourly, frozen_obs=currently_frozen
+            )
+            if built is not None:
+                policy, obs_view = built
+                can_write, _, _ = write_permit(self.gate, params, now)
+                inputs = CycleInputs(
+                    now=now,
+                    room=room_eval.room_temp,
+                    room_mask_changed=room_eval.mask_changed,
+                    drop_10min=room_eval.drop_10min,
+                    t_out=t_out,
+                    window_sensor_open=window_sensor_open,
+                    workday_fn=workday_fn,
+                    home_today=self.switch_on(SWITCH_HOME_TODAY),
+                    away_today=self.switch_on(SWITCH_AWAY_TODAY),
+                    rise_10min=room_eval.rise_10min,
+                    drop_sensor=room_eval.drop_sensor,
+                    rise_sensor=room_eval.rise_sensor,
+                    confirmed_min_flow=heating is True and confirmed_setpoint == params["flow_min"],
+                    boiler_heating=heating,
+                    boiler_flow=int(round(boiler.setpoint_readback)) if boiler.setpoint_readback is not None else None,
+                    stop_feedback_pending=bool(
+                        self.gate.pending and self.gate.pending.get("kind") == ActionKind.HVAC_OFF
+                    ),
+                    can_write_now=can_write,
+                )
+                cycle = run_cycle(inputs, self.control, params, self.schedule, self.param_version, policy)
+                self.view["thermal"] = {
+                    "plan": cycle.details,
+                    "decision": cycle.decision_summary(),
+                    "state": obs_view,
+                }
+                # 记录每 30 分钟的决策计划预测（供次日新口径评分，仅在非手动暂停或观察期有模型时记录）
+                if (
+                    self._last_plan_logged_at is None
+                    or now - self._last_plan_logged_at >= PLAN_PREDICTION_INTERVAL
+                ):
+                    self._last_plan_logged_at = now
+                    self.store.add_plan_prediction({
+                        "day": now.date().isoformat(),
+                        "at": now.isoformat(timespec="minutes"),
+                        "room": round(room_eval.room_temp, 3),
+                        "pred_2h": round(cycle.plan.pred_2h, 3),
+                        "pred_4h": round(cycle.plan.pred_4h, 3),
+                        "pred_6h": round(cycle.plan.pred_6h, 3),
+                        "mode": cycle.target.mode_label,
+                        "target": cycle.target.target,
+                        "heat_demand": cycle.advice.heat_demand,
+                        "flow": cycle.advice.flow_setpoint_c,
+                    })
+
+        if manual_paused:
+            self.limit_monitor.reset()
+            if cycle is not None:
+                # 裁决 2B：暂停观察期绝不进闸门写锅炉，但同步建议、供暖需求和 30 分钟开窗冻结状态便于面板观察
+                self.control = replace(cycle.state, confirmed_min_since=None, comfort_over_since=None)
+                self.last_advice = cycle.advice
+                if cycle.window_reason:
+                    self._record(now, EVENT_SKIP, f"观察期冻结偏差观测至 {cycle.state.freeze_until:%H:%M}：{cycle.window_reason}",
+                                 {"reason": cycle.window_reason})
+            else:
+                self._invalidate_observations()
+            self.status = STATUS_MANUAL
+            self._skip(now, "暂停自动控制已开启，不介入")
+            self.view.update(
+                room=room_eval, cycle=cycle, t_out=t_out, inputs_reason=reason,
+                auth_note=auth_note, forecast_12h_range=fc_range, boiler=boiler,
+            )
+            return self._finish(now, raised)
+
+        if reason is None:
+            if not authorized or cycle is None:
+                self._skip(now, f"等待热模型就绪：{auth_note}")
+            else:
+                if cycle.window_reason:
+                    self._record(now, EVENT_SKIP, f"冻结偏差观测至 {cycle.state.freeze_until:%H:%M}：{cycle.window_reason}",
+                                 {"reason": cycle.window_reason})
+                if cycle.safety_override:
+                    self._alert("safety_override", cycle.safety_override, "limit")
                 else:
-                    self._resolve(ch.key)
+                    self._resolve("safety_override")
+                self.control = cycle.state
+                advice = cycle.advice
+                self._last_valid_advice_at = now
+                self._record(now, EVENT_ADVICE, self._advice_text(advice), {"advice": advice.as_dict()},
+                             logbook_entry=False)
+                changes = self.limit_monitor.update(
+                    now, cycle.target.target, room_eval.room_temp,
+                    confirmed_setpoint, heating,
+                    params, cycle.state.arrival_at,
+                )
+                for ch in changes:
+                    if ch.active:
+                        self._alert(ch.key, ch.message, "limit")
+                    else:
+                        self._resolve(ch.key)
         else:
             self._invalidate_observations()
             self._skip(now, f"必要输入无效：{reason}")
@@ -1084,7 +1197,7 @@ class FloorHeatingRuntime:
 
         if self.gate.writes_paused:
             self._raise(raised, "writes_paused",
-                        "连续写入失败已达 X-12，已暂停自动写入；处理后请按「解除写入故障暂停」")
+                        "连续写入失败已达上限，已暂停自动写入；处理后请按「解除写入故障暂停」")
 
         if not authorized:
             self.status = STATUS_WAITING_CONFIG
@@ -1094,62 +1207,13 @@ class FloorHeatingRuntime:
             self.status = STATUS_RUNNING
         self.view.update(
             room=room_eval, cycle=cycle, t_out=t_out, inputs_reason=reason, auth_note=auth_note,
-            forecast_2h=forecast, boiler=boiler,
+            forecast_12h_range=fc_range, boiler=boiler,
         )
         return self._finish(now, raised)
-
-    def _shadow_update(
-        self, inputs: CycleInputs, baseline: CycleResult, boiler: BoilerSnapshot,
-    ) -> CycleResult | None:
-        """只计算一次候选方案，是否送入原闸门由控制周期决定。"""
-        now, room, t_out = inputs.now, inputs.room, baseline.t_out_eff
-        try:
-            th = self.store.data.get("thermal") or {}
-            model = th.get("model")
-            if not model:
-                self.view["thermal"] = None
-                return None
-            p = tuple(float(model["params"][k]) for k in thermal.NAMES)
-            duty = model.get("duty")
-            heat = thermal.heat_now(boiler.hvac_mode if not boiler.stopped else None,
-                                    str(boiler.preset) if boiler.preset else None, boiler.setpoint_readback,
-                                    duty, boiler.burner_burning)
-            weather = self._state(CONF_WEATHER)
-            cloud = to_float(weather.attributes.get("cloud_coverage")) if weather else None
-            state = th.get("state") or {}
-            at = dt_util.parse_datetime(state["at"]) if state.get("at") else None
-            if at is None or not timedelta(0) <= now - at <= timedelta(hours=2) or len(state.get("x") or []) != 3:
-                x, at = (room, room, room), now
-            else:
-                x = tuple(state["x"])
-                steps = int((now - at) / thermal.GRID_STEP)
-                if steps:
-                    x = thermal.advance(p, x, at, thermal.GRID_STEP * steps, room, heat, t_out, cloud)
-                    at += thermal.GRID_STEP * steps
-            policy = thermal.ThermalPolicy(p, x, t_out, thermal.expected_duty(duty, inputs.base_preset), now, cloud)
-            candidate = run_cycle(inputs, self.control, self.params, self.schedule, self.param_version, policy)
-            th["state"] = {"at": at.isoformat(), "x": [round(v, 4) for v in x]}
-            self.view["thermal"] = {
-                "plan": candidate.details,
-                "selected": False,
-                "decision": candidate.decision_summary(),
-                "baseline": baseline.decision_summary(),
-                "state": {"floor": round(x[0], 2), "room": round(x[1], 2), "mass": round(x[2], 2)},
-                "model": model,
-                "readiness": th.get("readiness"),
-                "last_test": th.get("last_test"),
-            }
-            return candidate
-        except (ArithmeticError, KeyError, TypeError, ValueError, IndexError, RuntimeError, AttributeError) as err:
-            _LOGGER.exception("热模型影子预测更新失败")
-            self.view["thermal"] = None
-            self.disable_invalid_model(now, f"热模型计算失败：{err}")
-            return None
 
     def _invalidate_observations(self) -> None:
         self.control.confirmed_min_since = None
         self.control.comfort_over_since = None
-        self.control.eco_confirmed_since = None
         self.limit_monitor.invalidate()
 
     def _raise(self, raised: set[str], key: str, message: str, *, notify: bool = True) -> None:
@@ -1173,15 +1237,15 @@ class FloorHeatingRuntime:
 
     def _fallback(self, now: datetime, authorized: bool, warming: bool, reason: str,
                   boiler: BoilerSnapshot, raised: set[str]) -> Advice | None:
-        """FR-09：常规建议缺失超过 X-10 时，经闸门评估受限回退（45°C）。"""
+        """FR-09：全部室温或室外温度失联超过 20 分钟时，经闸门评估 45°C 安全保底。"""
         if not authorized or warming:
             return None
-        timeout = timedelta(minutes=self.params["advice_timeout_min"])
+        timeout = timedelta(minutes=ADVICE_TIMEOUT_MIN)
         since = self._last_valid_advice_at or self._recovered_at
         if since is None or now - since < timeout:
             return None
         if not fallback_available(self.params):
-            self._raise(raised, "fallback_unavailable", "需要异常回退，但 45°C 不在当前出水上下限内，回退不可用")
+            self._raise(raised, "fallback_unavailable", "需要失联保底，但 45°C 不在当前出水上下限内，保底不可用")
             return None
         return fallback_advice(now, self.param_version, reason, boiler.describe())
 
@@ -1189,10 +1253,10 @@ class FloorHeatingRuntime:
     def _advice_text(advice: Advice) -> str:
         r = advice.reason
         if advice.kind == "fallback":
-            return f"异常回退建议：供暖开启，出水 {advice.flow_setpoint_c}°C（原因：{r.get('fallback_reason')}）"
+            return f"失联保底建议：供暖开启，出水 {advice.flow_setpoint_c}°C（原因：{r.get('fallback_reason')}）"
         return (
-            f"{mode_label_cn(r.get('mode'))}模式，目标 {r.get('target')}°C，室外 {r.get('t_out')}°C"
-            f"（有效 {r.get('t_out_eff')}°C），室温 {r.get('room')}°C，积分 {r.get('integral')}，"
+            f"{mode_label_cn(r.get('mode'))}模式，目标 {r.get('target')}°C，室外 {r.get('t_out')}°C，"
+            f"室温 {r.get('room')}°C，偏差补偿 {r.get('d_est', 0):+.3f}°C/h，"
             f"{'开窗冻结，' if r.get('window') else ''}"
             f"建议{'供暖' if advice.heat_demand else '停止供暖'}，出水 {advice.flow_setpoint_c}°C"
         )
@@ -1244,11 +1308,7 @@ class FloorHeatingRuntime:
         if self._unloading:
             recheck = "集成正在卸载"
         elif self.switch_on(SWITCH_MANUAL) or not self.switch_on(SWITCH_SEASON):
-            recheck = "下发前复核：总控或手动模式已变化"
-        elif advice.reason.get("strategy") == "thermal" and (
-            not self.switch_on(SWITCH_MODEL) or self.model_blocker(dt_util.now())
-        ):
-            recheck = "下发前复核：热模型授权失效"
+            recheck = "下发前复核：总控或暂停开关已变化"
         elif not fresh.available or fresh.fault or fresh.hvac_mode != before.hvac_mode or fresh.preset != before.preset:
             recheck = "下发前复核：锅炉状态已变化"
         if recheck or not climate:
@@ -1267,13 +1327,12 @@ class FloorHeatingRuntime:
             service, data = "set_hvac_mode", {"entity_id": climate, "hvac_mode": mode}
         assert service in ALLOWED_SERVICES and data["entity_id"] == climate
 
-        params = self.params
         record_write(self.gate, now)
         self.context = Context()
         try:
             await self.hass.services.async_call("climate", service, data, blocking=True, context=self.context)
         except Exception as err:  # noqa: BLE001
-            paused = record_outcome(self.gate, action, False, now, params)
+            paused = record_outcome(self.gate, action, False, now)
             self.last_execution = ExecutionResult(
                 advice.advice_id, ExecStatus.CALL_FAILED, now, action=action.describe(),
                 old_flow=before.setpoint_readback, new_flow=action.value, old_mode=before.hvac_mode,
@@ -1283,7 +1342,7 @@ class FloorHeatingRuntime:
             self._alert("exec_failed", msg, "exec")
             self._record(now, EVENT_EXECUTION, msg, {"result": self.last_execution.as_dict()})
             if paused:
-                self._alert("writes_paused", "连续写入失败已达 X-12，已暂停自动写入；处理后请按「解除写入故障暂停」", "cycle")
+                self._alert("writes_paused", "连续写入失败已达上限，已暂停自动写入；处理后请按「解除写入故障暂停」", "cycle")
             await self._save(now)
             return
 
@@ -1305,7 +1364,7 @@ class FloorHeatingRuntime:
         )
         self._record(now, EVENT_EXECUTION, f"已下发 {action.describe()}，等待设备回读确认",
                      {"result": self.last_execution.as_dict()}, logbook_entry=False)
-        timeout = timedelta(minutes=params["feedback_timeout_min"])
+        timeout = timedelta(minutes=FEEDBACK_TIMEOUT_MIN)
         if self._pending_timer:
             self._pending_timer()
         self._pending_timer = async_call_later(self.hass, timeout + timedelta(seconds=1), self._pending_timeout)
@@ -1325,17 +1384,15 @@ class FloorHeatingRuntime:
                              Preset(pending["preset"]) if pending.get("preset") else None)
         started = dt_util.parse_datetime(pending["started_at"])
         boiler = self.boiler_snapshot()
-        status = check_feedback(action, started, boiler, now,
-                                timedelta(minutes=self.params["feedback_timeout_min"]))
+        status = check_feedback(action, started, boiler, now, timedelta(minutes=FEEDBACK_TIMEOUT_MIN))
         if status is FeedbackStatus.WAITING:
             return
         ok = status is FeedbackStatus.CONFIRMED
-        paused = record_outcome(self.gate, action, ok, now, self.params)
+        paused = record_outcome(self.gate, action, ok, now)
         if self._pending_timer:
             self._pending_timer()
             self._pending_timer = None
-        source = (self._readback_entity(boiler.preset) if action.kind is ActionKind.SET_FLOW
-                  else self.entity(CONF_CLIMATE))
+        source = self.entity(CONF_SETPOINT_NORMAL) if action.kind is ActionKind.SET_FLOW else self.entity(CONF_CLIMATE)
         self.last_execution = ExecutionResult(
             pending["advice_id"],
             ExecStatus.CONFIRMED if ok else ExecStatus.FEEDBACK_TIMEOUT,
@@ -1362,10 +1419,10 @@ class FloorHeatingRuntime:
                 change = f"预设 {old}→{boiler.preset}（{action.describe()}）"
             else:
                 change = f"采暖 {pending.get('old_mode')}→{boiler.hvac_mode}"
-            prefix = "异常回退，" if pending.get("advice_kind") == "fallback" else ""
+            prefix = "失联保底，" if pending.get("advice_kind") == "fallback" else ""
             text = (f"{prefix}{mode_label_cn(r.get('mode'))}模式，室外 {self._num(r.get('t_out'))}°C，"
                     f"室温 {self._num(r.get('room'))}°C，目标 {self._num(r.get('target'))}°C，"
-                    f"积分 {r.get('integral', '—')}，{change}（参数 {self.param_version}，已回读确认）")
+                    f"{change}（参数 {self.param_version}，已回读确认）")
             self._record(now, EVENT_EXECUTION, text, {"result": self.last_execution.as_dict()})
         else:
             msg = f"{action.describe()} 回读超时，未确认执行；不自动重试，至少等待 P-15 后再评估"
@@ -1374,7 +1431,7 @@ class FloorHeatingRuntime:
                 self.status = STATUS_PAUSED_FAULT
             self._record(now, EVENT_EXECUTION, msg, {"result": self.last_execution.as_dict()})
         if paused:
-            self._alert("writes_paused", "连续写入失败已达 X-12，已暂停自动写入；处理后请按「解除写入故障暂停」", "cycle")
+            self._alert("writes_paused", "连续写入失败已达上限，已暂停自动写入；处理后请按「解除写入故障暂停」", "cycle")
         self._spawn(self._save(now), "save")
         self._refresh_view()
 
@@ -1434,7 +1491,6 @@ class FloorHeatingRuntime:
             control=self.control,
             report=self.report,
             report_range=self.report_range,
-            takeover=self.store.data.get("takeover") or {},
             last_analysis=self.store.data.get("last_analysis"),
         )
         self._dispatch()

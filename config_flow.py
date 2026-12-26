@@ -1,7 +1,4 @@
-"""配置流程与选项：实体选择、出水上下限、控制参数、室温传感器、通知（FR-15）。
-
-常用的目标室温、时段边界与校准时段由集成页面上的实体修改（number / time / datetime），不在选项中重复。
-"""
+"""配置流程与选项：实体选择、出水上下限、控制与保护参数、室温传感器、通知（FR-15，v0.3 精简版）。"""
 
 from __future__ import annotations
 
@@ -14,20 +11,15 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import selector
 
 from .const import (
-    BASE_PRESETS,
-    CONF_BASE_PRESET,
     CONF_BURNER,
     CONF_CLIMATE,
-    CONF_ECO_STAGE,
     CONF_GAS,
-    CONF_ILLUMINANCE,
     CONF_NOTIFY,
     CONF_OUTDOOR,
     CONF_OUTDOOR_STOP,
     CONF_PARAMS,
     CONF_RETURN_PIPE,
     CONF_ROOM_SENSORS,
-    CONF_SETPOINT_ECO,
     CONF_SETPOINT_NORMAL,
     CONF_WEATHER,
     CONF_WINDOW,
@@ -40,18 +32,16 @@ from .const import (
 )
 from .core.params import PARAM_SPECS, coerce_params, default_params, validate_params
 
-# 需求 §4.2 已核实的实体，作为默认值（仅当在 HA 中存在时预填；多个候选取第一个存在的）
+# 需求 §4.2 已核实的实体，仅当在 HA 中存在时预填
 SUGGESTED: dict[str, str | tuple[str, ...]] = {
     CONF_CLIMATE: "climate.rbs_g56xi_lie_cai_nuan",
     CONF_SETPOINT_NORMAL: "sensor.lin_nei_guo_lu_cai_nuan_she_ding_wen_du_pu_tong_mo_shi",
-    CONF_SETPOINT_ECO: "sensor.lin_nei_guo_lu_cai_nuan_she_ding_wen_du_jie_neng_mo_shi",
     CONF_BURNER: "sensor.rbs_g56xi_lie_ran_shao_zhuang_tai",
     CONF_OUTDOOR: "sensor.qweather_pro_wu_zhong_real_time_temperature",
     CONF_WEATHER: "weather.qweather_pro_wu_zhong_weather",
     CONF_GAS: "sensor.chu_fang_ran_qi_biao_ran_qi_biao_du_shu",
     CONF_WORKDAY: ("binary_sensor.cn_workday_today", "binary_sensor.workday"),
     CONF_WINDOW: "binary_sensor.any_window_open",
-    CONF_ILLUMINANCE: "sensor.xiao_mi_ren_ti_chuan_gan_qi_2s_yi_dong_jian_ce_chuan_gan_qi_guang_zhao_du",
     CONF_RETURN_PIPE: "sensor.miaomiaoc_cn_blt_3_1nqfvjpb0cg00_t2_temperature_p_2_1",
 }
 DEFAULT_ROOMS: tuple[tuple[str, str, float], ...] = (
@@ -66,16 +56,12 @@ ENTITY_FIELDS: tuple[tuple[str, list[str], bool], ...] = (
     (CONF_OUTDOOR, ["sensor"], True),
     (CONF_WORKDAY, ["binary_sensor"], False),
     (CONF_WEATHER, ["weather"], False),
-    (CONF_SETPOINT_ECO, ["sensor"], False),
     (CONF_BURNER, ["sensor"], False),
     (CONF_GAS, ["sensor"], False),
     (CONF_WINDOW, ["binary_sensor", "input_boolean"], False),
-    (CONF_ILLUMINANCE, ["sensor"], False),
     (CONF_RETURN_PIPE, ["sensor"], False),
 )
-TEMPERATURE_KEYS = (CONF_SETPOINT_NORMAL, CONF_SETPOINT_ECO, CONF_OUTDOOR, CONF_RETURN_PIPE)
-
-STOP_MODE_KEYS = (CONF_ECO_STAGE, CONF_OUTDOOR_STOP, CONF_BASE_PRESET)
+TEMPERATURE_KEYS = (CONF_SETPOINT_NORMAL, CONF_OUTDOOR, CONF_RETURN_PIPE)
 
 # 由集成页面的 number 实体修改（number.py），不出现在选项中
 ENTITY_PARAM_KEYS: tuple[str, ...] = ("comfort_temp", "sleep_temp", "away_temp")
@@ -83,8 +69,7 @@ ENTITY_PARAM_KEYS: tuple[str, ...] = ("comfort_temp", "sleep_temp", "away_temp")
 PARAM_GROUPS: dict[str, tuple[str, ...]] = {
     "limits": ("flow_min", "flow_max"),
     "control": (
-        "curve_base", "curve_slope", "ki", "integral_limit", "heatup_rate", "comfort_tolerance",
-        "arrival_grace", "sensor_stale_hours", "target_change_notice",
+        "comfort_tolerance", "arrival_grace", "sensor_stale_hours",
         "rinnai_min_write_interval", "rinnai_max_writes_per_day",
     ),
 }
@@ -106,7 +91,6 @@ def _entity_schema(hass: HomeAssistant, current: dict[str, Any]) -> vol.Schema:
         marker = vol.Required if required else vol.Optional
         opts = {"description": {"suggested_value": value}} if value else {}
         if key == CONF_WORKDAY:
-            # 未来日期需调用所属集成的 check_date，只允许这两个集成的实体
             config = selector.EntitySelectorConfig(
                 filter=[{"integration": i, "domain": "binary_sensor"} for i in WORKDAY_INTEGRATIONS]
             )
@@ -168,7 +152,7 @@ def _params_schema(keys: tuple[str, ...], params: dict[str, float]) -> dict[Any,
 
 
 class FloorHeatingConfigFlow(ConfigFlow, domain=DOMAIN):
-    VERSION = 2
+    VERSION = 3
 
     def __init__(self) -> None:
         self._data: dict[str, Any] = {}
@@ -183,7 +167,6 @@ class FloorHeatingConfigFlow(ConfigFlow, domain=DOMAIN):
         if user_input is not None:
             errors = _validate_entities(self.hass, user_input)
             if not errors:
-                # 同一台锅炉只允许一个实例控制
                 await self.async_set_unique_id(user_input[CONF_CLIMATE])
                 self._abort_if_unique_id_configured()
                 self._data = {k: v for k, v in user_input.items() if v}
@@ -287,13 +270,9 @@ class FloorHeatingOptionsFlow(OptionsFlow):
     async def async_step_control(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         cfg = {**STOP_MODE_DEFAULTS, **self._cfg}
         extra = {
-            vol.Required(CONF_BASE_PRESET, default=cfg[CONF_BASE_PRESET]): selector.SelectSelector(
-                selector.SelectSelectorConfig(options=list(BASE_PRESETS), translation_key=CONF_BASE_PRESET)
-            ),
-            vol.Required(CONF_ECO_STAGE, default=bool(cfg[CONF_ECO_STAGE])): selector.BooleanSelector(),
             vol.Required(CONF_OUTDOOR_STOP, default=bool(cfg[CONF_OUTDOOR_STOP])): selector.BooleanSelector(),
         }
-        return self._param_step("control", PARAM_GROUPS["control"], user_input, extra, STOP_MODE_KEYS)
+        return self._param_step("control", PARAM_GROUPS["control"], user_input, extra, (CONF_OUTDOOR_STOP,))
 
     async def async_step_advanced(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         return self._param_step("advanced", PARAM_GROUPS["advanced"], user_input)

@@ -5,6 +5,13 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
+from .params import (
+    LIMIT_HIGH_MINUTES,
+    LIMIT_LOW_MINUTES,
+    LIMIT_OVERSHOOT_C,
+    LIMIT_OVERSHOOT_MINUTES,
+)
+
 RECENT_WINDOW = timedelta(hours=2)
 MAX_OBSERVATION_GAP = timedelta(minutes=15)
 
@@ -82,9 +89,9 @@ class LimitMonitor:
         at_max = confirmed_setpoint is not None and heat_on is True and confirmed_setpoint >= hi
 
         self._at_min_since = (self._at_min_since or now) if at_min else None
-        if self._at_min_since and now - self._at_min_since >= timedelta(minutes=params["limit_low_minutes"]):
+        if self._at_min_since and now - self._at_min_since >= timedelta(minutes=LIMIT_LOW_MINUTES):
             self._last_min_run_ok_at = now
-        over = room > target + params["limit_overshoot_c"]
+        over = room > target + LIMIT_OVERSHOOT_C
         self._over_since = (self._over_since or now) if over else None
         self._at_max_since = (self._at_max_since or now) if at_max else None
 
@@ -94,12 +101,12 @@ class LimitMonitor:
             self._last_min_run_ok_at is not None
             and now - self._last_min_run_ok_at <= RECENT_WINDOW
             and self._over_since is not None
-            and now - self._over_since >= timedelta(minutes=params["limit_overshoot_minutes"])
+            and now - self._over_since >= timedelta(minutes=LIMIT_OVERSHOOT_MINUTES)
         )
         changes += self._transition(
             "limit_low_overshoot", low_cond,
             f"出水设定已处于下限 {int(lo)}°C，室温 {room:.1f}°C 仍高于目标 {target:.1f}°C 超过 "
-            f"{params['limit_overshoot_c']}°C，持续 {self._minutes(now, self._over_since)} 分钟，可能过冲",
+            f"{LIMIT_OVERSHOOT_C}°C，持续 {self._minutes(now, self._over_since)} 分钟，可能过冲",
         )
 
         below_tolerance = room < target - params["comfort_tolerance"]
@@ -123,7 +130,7 @@ class LimitMonitor:
             )
         high_cond = (
             self._at_max_since is not None
-            and now - self._at_max_since >= timedelta(minutes=params["limit_high_minutes"])
+            and now - self._at_max_since >= timedelta(minutes=LIMIT_HIGH_MINUTES)
             and missed
         )
         changes += self._transition(

@@ -16,12 +16,6 @@ run_daily_analysis:
       selector:
         config_entry:
           integration: floor_heating
-run_calibration:
-  fields:
-    entry_id:
-      selector:
-        config_entry:
-          integration: floor_heating
 resume_writes:
   fields:
     entry_id:

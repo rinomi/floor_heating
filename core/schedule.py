@@ -1,4 +1,4 @@
-"""FR-01 模式与目标室温、FR-03 预热。"""
+"""FR-01 模式与目标室温、12 小时目标轨迹（纯热模型版，已移除旧 P-10 预热）。"""
 
 from __future__ import annotations
 
@@ -7,6 +7,9 @@ from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 
 from .models import Mode
+from .params import PREHEAT_LOOKAHEAD_H
+from .series import GRID_STEP
+
 
 @dataclass(frozen=True)
 class ScheduleConfig:
@@ -61,19 +64,16 @@ def mode_target(mode: Mode, params: dict[str, float]) -> float:
     }[mode]
 
 
-def effective_heatup_rate(params: dict[str, float], target: float, t_out: float) -> float:
-    """D-14：按室内外温差修正回温速度，温差越大越慢；限幅后保守使用。"""
-    delta = max(target - t_out, 1.0)
-    factor = params["heatup_ref_delta"] / delta
-    factor = min(max(factor, 0.5), 1.25)
-    return params["heatup_rate"] * factor
-
-
-def preheat_start(params: dict[str, float], room: float, target: float, t_out_eff: float, at: datetime) -> datetime:
-    """按 P-10 常数回温速度估计的预热开始时刻（FR-03）。"""
-    rate = effective_heatup_rate(params, target, t_out_eff)
-    planned = target - min(params["comfort_tolerance"], rate * params["arrival_grace"] / 60)
-    return at - timedelta(hours=max(planned - room, 0.0) / rate)
+def _mode_at(
+    at: datetime,
+    today: date,
+    cfg: ScheduleConfig,
+    workday_fn: Callable[[date], bool | None],
+    home_today: bool,
+    away_today: bool,
+) -> Mode:
+    d = at.date()
+    return base_mode(at, cfg, workday_fn(d), home_today and d == today, away_today and d == today)
 
 
 def next_rise(
@@ -83,16 +83,14 @@ def next_rise(
     workday_fn: Callable[[date], bool | None],
     home_today: bool,
     away_today: bool = False,
-    horizon_h: float = 12,
+    horizon_h: float = PREHEAT_LOOKAHEAD_H,
 ) -> tuple[datetime, Mode, float] | None:
-    """未来 horizon_h 小时内第一个目标高于当前时间表目标的时点（FR-20 影子预测用）。"""
+    """未来 horizon_h 小时内第一个目标高于当前时间表目标的时点。
+
+    「今天离家」开启时不知道回家时间，不为跨日之前的舒适时段提前预热。
+    """
     today = now.date()
-
-    def mode_at(at: datetime) -> Mode:
-        d = at.date()
-        return base_mode(at, cfg, workday_fn(d), home_today and d == today, away_today and d == today)
-
-    current = mode_target(mode_at(now), params)
+    current = mode_target(_mode_at(now, today, cfg, workday_fn, home_today, away_today), params)
     horizon = now + timedelta(hours=horizon_h)
     boundaries = sorted({time(), cfg.sleep_start, cfg.sleep_end, cfg.away_start, cfg.away_end})
     found: list[tuple[datetime, Mode, float]] = []
@@ -101,13 +99,63 @@ def next_rise(
         for boundary in boundaries:
             at = datetime.combine(day, boundary, tzinfo=now.tzinfo)
             if now < at <= horizon:
-                future = mode_at(at)
-                if away_today and future is Mode.COMFORT:
+                future = _mode_at(at, today, cfg, workday_fn, home_today, away_today)
+                if away_today and day == today and future is Mode.COMFORT:
                     continue
                 if mode_target(future, params) > current:
                     found.append((at, future, mode_target(future, params)))
         day += timedelta(days=1)
     return min(found, key=lambda f: f[0]) if found else None
+
+
+def last_scheduled_arrival(
+    now: datetime,
+    cfg: ScheduleConfig,
+    params: dict[str, float],
+    workday_fn: Callable[[date], bool | None],
+    home_today: bool,
+    away_today: bool = False,
+) -> datetime | None:
+    """当前时间表模式最近一次目标升高的整点边界（供上限未达标告警追踪宽限期）。"""
+    today = now.date()
+    current = _mode_at(now, today, cfg, workday_fn, home_today, away_today)
+    current_target = mode_target(current, params)
+    boundaries = sorted({time(), cfg.sleep_start, cfg.sleep_end, cfg.away_start, cfg.away_end})
+    arrival = None
+    day = today - timedelta(days=1)
+    while day <= today:
+        for boundary in boundaries:
+            at = datetime.combine(day, boundary, tzinfo=now.tzinfo)
+            if at <= now and _mode_at(at, today, cfg, workday_fn, home_today, away_today) is current:
+                prev_m = _mode_at(at - timedelta(microseconds=1), today, cfg, workday_fn, home_today, away_today)
+                if mode_target(prev_m, params) < current_target:
+                    arrival = at
+        day += timedelta(days=1)
+    return arrival
+
+
+def schedule_trajectory(
+    now: datetime,
+    steps: int,
+    cfg: ScheduleConfig,
+    params: dict[str, float],
+    workday_fn: Callable[[date], bool | None],
+    home_today: bool,
+    away_today: bool = False,
+) -> tuple[list[Mode], list[float]]:
+    """生成从 now 起每 5 分钟一步的 (mode_seq, target_seq)。
+
+    「今天离家」开启时，跨日后次日早晨仍按时间表；当天未归时不提前向舒适预热。
+    """
+    today = now.date()
+    modes: list[Mode] = []
+    targets: list[float] = []
+    for k in range(steps):
+        at = now + GRID_STEP * k
+        m = _mode_at(at, today, cfg, workday_fn, home_today, away_today)
+        modes.append(m)
+        targets.append(mode_target(m, params))
+    return modes, targets
 
 
 @dataclass(frozen=True)
@@ -125,67 +173,3 @@ class TargetResult:
         if self.preheat_for is not None:
             return f"preheat->{self.preheat_for}"
         return str(self.mode)
-
-
-def compute_target(
-    now: datetime,
-    room: float,
-    t_out_eff: float,
-    cfg: ScheduleConfig,
-    params: dict[str, float],
-    workday_fn: Callable[[date], bool | None],
-    home_today: bool,
-    away_today: bool = False,
-    held_at: datetime | None = None,
-    held_mode: Mode | None = None,
-    held_target: float | None = None,
-) -> TargetResult:
-    """计算当前目标，并在未来目标更高且回温时间不足时提前切换（FR-03）。"""
-    today = now.date()
-
-    def mode_at(at: datetime) -> Mode:
-        d = at.date()
-        return base_mode(at, cfg, workday_fn(d), home_today and d == today, away_today and d == today)
-
-    current = mode_at(now)
-    current_target = mode_target(current, params)
-    boundaries = sorted({time(), cfg.sleep_start, cfg.sleep_end, cfg.away_start, cfg.away_end})
-    scheduled_arrival = None
-    day = today - timedelta(days=1)
-    while day <= today:
-        for boundary in boundaries:
-            at = datetime.combine(day, boundary, tzinfo=now.tzinfo)
-            if at <= now and mode_at(at) is current and mode_target(mode_at(at - timedelta(microseconds=1)), params) < current_target:
-                scheduled_arrival = at
-        day += timedelta(days=1)
-    best: TargetResult = TargetResult(current, current_target, current_target, scheduled_arrival_at=scheduled_arrival)
-
-    horizon = now + timedelta(hours=params["preheat_lookahead_h"])
-    day = today
-    while day <= horizon.date():
-        for boundary in boundaries:
-            at = datetime.combine(day, boundary, tzinfo=now.tzinfo)
-            if not now < at <= horizon:
-                continue
-            future = mode_at(at)
-            if away_today and future is Mode.COMFORT:
-                continue
-            future_target = mode_target(future, params)
-            if future_target > best.target:
-                if preheat_start(params, room, future_target, t_out_eff, at) <= now:
-                    best = TargetResult(current, current_target, future_target, future, at, scheduled_arrival)
-        day += timedelta(days=1)
-    if (
-        held_at is not None
-        and now < held_at <= horizon
-        and held_mode is not None
-        and not (away_today and held_mode is Mode.COMFORT)
-        and held_target is not None
-        and current_target < held_target
-        and best.target <= held_target
-        and mode_at(held_at) is held_mode
-        and mode_at(held_at - timedelta(microseconds=1)) is not held_mode
-        and mode_target(held_mode, params) == held_target
-    ):
-        best = TargetResult(current, current_target, held_target, held_mode, held_at, scheduled_arrival)
-    return best

@@ -1,4 +1,4 @@
-"""地暖锅炉自动控制集成。"""
+"""地暖锅炉自动控制集成（v0.3 纯热模型版）。"""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant, ServiceCall, ServiceResponse, SupportsResponse
 from homeassistant.exceptions import ConfigEntryNotReady, ServiceValidationError
-from homeassistant.helpers import config_validation as cv
+from homeassistant.helpers import config_validation as cv, entity_registry as er
 from homeassistant.helpers.http import KEY_HASS
 from homeassistant.helpers.typing import ConfigType
 from homeassistant.util import dt as dt_util
@@ -23,14 +23,15 @@ from homeassistant.util import dt as dt_util
 from .const import (
     CONF_PARAMS,
     CONF_PARAMS_MIGRATION,
+    DEPRECATED_ENTITIES,
     DOMAIN,
     SERVICE_GENERATE_REPORT,
     SERVICE_RESUME_WRITES,
     SERVICE_RUN_ANALYSIS,
-    SERVICE_RUN_CALIBRATION,
 )
 from .core.params import DEVICE_MIN_HEATING_FLOW, coerce_params
 from .runtime import FloorHeatingRuntime
+from .storage import FloorHeatingStore, ThermalHistoryStore
 
 PLATFORMS = [
     Platform.SENSOR, Platform.BINARY_SENSOR, Platform.BUTTON, Platform.DATETIME, Platform.NUMBER,
@@ -42,6 +43,17 @@ _LOGGER = logging.getLogger(__name__)
 type FloorHeatingConfigEntry = ConfigEntry[FloorHeatingRuntime]
 
 ENTRY_SCHEMA = vol.Schema({vol.Optional("entry_id"): cv.string})
+
+_DEPRECATED_OPTION_KEYS = (
+    "illuminance_entity",
+    "setpoint_eco_entity",
+    "base_preset",
+    "eco_stage_enabled",
+    "calibration_start",
+    "calibration_end",
+    "params_migration_v2",
+)
+
 
 def _invalid_params_alert(hass: HomeAssistant, entry: FloorHeatingConfigEntry, error: ValueError) -> None:
     message = f"参数配置无法读取：{error}。自动下发已暂停，请修正配置或恢复备份后重载。"
@@ -58,28 +70,49 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
 
 
 async def async_migrate_entry(hass: HomeAssistant, entry: FloorHeatingConfigEntry) -> bool:
-    if entry.version != 1:
+    """支持从 v1 / v2 平滑升级到 v3（纯热模型精简版），保留全部有效用户参数（含 flow_max 等）。"""
+    if entry.version not in (1, 2):
         return False
     raw = {**entry.data, **entry.options}.get(CONF_PARAMS)
     try:
         if raw is not None and not isinstance(raw, dict):
             raise ValueError("参数配置必须为对象")
-        old = coerce_params({"flow_min": 38, "comfort_tolerance": 0.3, "arrival_grace": 15, **(raw or {})})
+        base_seed = {"flow_min": 38, "comfort_tolerance": 0.3, "arrival_grace": 15} if entry.version == 1 else {}
+        old = coerce_params({**base_seed, **(raw or {})})
     except ValueError as err:
         _invalid_params_alert(hass, entry, err)
         return False
-    new = {
-        **old,
-        "flow_min": max(old["flow_min"], DEVICE_MIN_HEATING_FLOW),
-        "comfort_tolerance": 0.5,
-        "arrival_grace": 60,
-    }
+
+    if entry.version == 1:
+        new = {
+            **old,
+            "flow_min": max(old["flow_min"], DEVICE_MIN_HEATING_FLOW),
+            "comfort_tolerance": 0.5,
+            "arrival_grace": 60,
+        }
+    else:
+        new = {**old, "flow_min": max(old["flow_min"], DEVICE_MIN_HEATING_FLOW)}
+
+    cleaned_options = {k: v for k, v in entry.options.items() if k not in _DEPRECATED_OPTION_KEYS}
+    cleaned_data = {k: v for k, v in entry.data.items() if k not in _DEPRECATED_OPTION_KEYS}
+    cleaned_options[CONF_PARAMS] = new
+    cleaned_options[CONF_PARAMS_MIGRATION] = {"from_version": entry.version, "old": old, "new": new}
+
     hass.config_entries.async_update_entry(
         entry,
-        version=2,
-        options={**entry.options, CONF_PARAMS: new, CONF_PARAMS_MIGRATION: {"old": old, "new": new}},
+        version=3,
+        data=cleaned_data,
+        options=cleaned_options,
     )
     return True
+
+
+def _cleanup_deprecated_entities(hass: HomeAssistant, entry_id: str) -> None:
+    reg = er.async_get(hass)
+    for platform, suffix in DEPRECATED_ENTITIES:
+        entity_id = reg.async_get_entity_id(platform, DOMAIN, f"{entry_id}_{suffix}")
+        if entity_id:
+            reg.async_remove(entity_id)
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: FloorHeatingConfigEntry) -> bool:
@@ -89,6 +122,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: FloorHeatingConfigEntry)
         _invalid_params_alert(hass, entry, err)
         raise ConfigEntryNotReady("参数配置无效，自动下发已暂停") from err
     persistent_notification.async_dismiss(hass, f"{DOMAIN}_{entry.entry_id}_invalid_params")
+    _cleanup_deprecated_entities(hass, entry.entry_id)
     runtime = FloorHeatingRuntime(hass, entry)
     entry.runtime_data = runtime
     await runtime.async_start()
@@ -105,9 +139,8 @@ async def async_unload_entry(hass: HomeAssistant, entry: FloorHeatingConfigEntry
 
 
 async def async_remove_entry(hass: HomeAssistant, entry: FloorHeatingConfigEntry) -> None:
-    from .storage import FloorHeatingStore
-
     await FloorHeatingStore(hass, entry.entry_id).async_remove()
+    await ThermalHistoryStore(hass, entry.entry_id).async_remove()
 
 
 async def _async_options_updated(hass: HomeAssistant, entry: FloorHeatingConfigEntry) -> None:
@@ -125,7 +158,7 @@ def _runtimes(hass: HomeAssistant, call: ServiceCall) -> list[FloorHeatingRuntim
 
 
 def _register_services(hass: HomeAssistant) -> None:
-    from .jobs import async_calibrate, async_daily_analysis, async_generate_report
+    from .jobs import async_daily_analysis, async_generate_report
 
     async def generate_report(call: ServiceCall) -> ServiceResponse:
         runtime = _runtimes(hass, call)[0]
@@ -141,11 +174,6 @@ def _register_services(hass: HomeAssistant) -> None:
     async def run_analysis(call: ServiceCall) -> ServiceResponse:
         return await async_daily_analysis(_runtimes(hass, call)[0])
 
-    async def run_calibration(call: ServiceCall) -> None:
-        runtime = _runtimes(hass, call)[0]
-        runtime.store.data.pop("takeover", None)
-        await async_calibrate(runtime)
-
     async def resume_writes(call: ServiceCall) -> None:
         for runtime in _runtimes(hass, call):
             await runtime.async_resume_writes()
@@ -157,7 +185,6 @@ def _register_services(hass: HomeAssistant) -> None:
     )
     hass.services.async_register(DOMAIN, SERVICE_RUN_ANALYSIS, run_analysis, schema=ENTRY_SCHEMA,
                                  supports_response=SupportsResponse.OPTIONAL)
-    hass.services.async_register(DOMAIN, SERVICE_RUN_CALIBRATION, run_calibration, schema=ENTRY_SCHEMA)
     hass.services.async_register(DOMAIN, SERVICE_RESUME_WRITES, resume_writes, schema=ENTRY_SCHEMA)
 
 

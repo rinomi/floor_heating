@@ -2,6 +2,7 @@
 
 闸门只决定「是否下发、下发什么」，一次最多产生一个写操作；真正的服务调用、
 回读等待由集成层执行，并通过 :func:`check_feedback` 判断结果。
+供暖固定使用普通模式（D-27 精简，裁决 4A）；停供默认切户外模式。
 """
 
 from __future__ import annotations
@@ -14,11 +15,13 @@ from typing import Any
 
 from .models import Advice, AdviceKind
 from .params import (
+    ADVICE_TIMEOUT_MIN,
     DEVICE_FLOW_STEP,
     DEVICE_MAX_FLOW,
     DEVICE_MIN_FLOW,
     DEVICE_MIN_HEATING_FLOW,
     FALLBACK_FLOW_C,
+    MAX_CONSECUTIVE_FAILURES,
     validate_params,
 )
 
@@ -84,13 +87,12 @@ class BoilerSnapshot:
     hvac_mode: str | None
     preset: Preset | None
     setpoint_readback: float | None
-    """当前预设模式对应的独立设定回读（非 climate 乐观值）。"""
+    """普通模式独立设定回读（非 climate 乐观值）。"""
     setpoint_reported_at: datetime | None
     normal_setpoint_readback: float | None
-    """普通模式设定回读，用于恢复采暖前核实原设定（FR-08）。"""
+    """普通模式设定回读，用于恢复采暖或切回普通模式前核实原设定（FR-08）。"""
     fault: bool
     mode_changed_at: datetime | None
-    eco_setpoint_readback: float | None = None
     burner_burning: bool | None = None
     """燃烧状态实体显示采暖燃烧中；None 表示未配置或状态未知。"""
     burner_since: datetime | None = None
@@ -100,13 +102,6 @@ class BoilerSnapshot:
         """采暖关闭或处于户外（防冻）模式，均视为已停供。"""
         return self.hvac_mode == HVAC_OFF or (self.hvac_mode == HVAC_HEAT and self.preset is Preset.OUTDOOR)
 
-    def preset_readback(self, preset: Preset) -> float | None:
-        if preset is Preset.ENERGY_SAVING:
-            return self.eco_setpoint_readback
-        if preset is Preset.NORMAL:
-            return self.normal_setpoint_readback
-        return None
-
     def describe(self) -> dict[str, Any]:
         return {
             "available": self.available,
@@ -114,7 +109,6 @@ class BoilerSnapshot:
             "preset": str(self.preset) if self.preset else None,
             "setpoint_readback": self.setpoint_readback,
             "normal_setpoint_readback": self.normal_setpoint_readback,
-            "eco_setpoint_readback": self.eco_setpoint_readback,
             "burner_burning": self.burner_burning,
             "fault": self.fault,
         }
@@ -125,11 +119,11 @@ class GateContext:
     season_on: bool | None
     manual_on: bool | None
     authorized: bool
-    """采暖季已按 FR-17 接管，自动控制获授权。"""
+    """热模型已就绪，自动控制获授权。"""
     authorization_note: str = ""
     inputs_ok: bool = True
     inputs_reason: str | None = None
-    outdoor_stop: bool = False
+    outdoor_stop: bool = True
     """停供时切户外模式而非关闭采暖（D-27）。"""
 
 
@@ -268,18 +262,14 @@ def evaluate(
         return _reject("重复建议", "advice_invalid")
     if advice.generated_at > now + CLOCK_SKEW:
         return _reject("建议时间异常（晚于当前时间）", "advice_invalid")
-    if now - advice.generated_at > timedelta(minutes=params["advice_timeout_min"]):
+    if now - advice.generated_at > timedelta(minutes=ADVICE_TIMEOUT_MIN):
         return _reject("建议已超时", "advice_invalid")
     if state.last_advice_at and advice.generated_at < state.last_advice_at:
         return _reject("建议早于已处理的建议", "advice_invalid")
     if not isinstance(advice.heat_demand, bool):
         return _reject("建议的供暖需求字段无效", "advice_invalid")
-    try:
-        desired_preset = Preset(advice.preset) if advice.preset is not None else None
-    except ValueError:
-        desired_preset = None
-    if advice.preset is not None and desired_preset not in WRITABLE_PRESETS:
-        return _reject(f"建议的预设 {advice.preset} 无效", "advice_invalid")
+    if advice.preset is not None and advice.preset != Preset.NORMAL:
+        return _reject(f"建议的预设 {advice.preset} 无效（仅允许普通模式）", "advice_invalid")
     # 5. 出水范围（越界拒绝，不截断）
     if advice.heat_demand and not flow_in_limits(advice.flow_setpoint_c, params):
         return _reject(
@@ -299,10 +289,10 @@ def evaluate(
                 f"锅炉处于 {boiler.preset or '未知'} 模式（固定温度或无法识别），不继续常规调节",
                 "boiler_preset_unsupported",
             )
-        switching = advice.heat_demand and desired_preset not in (None, boiler.preset)
-        if not switching and boiler.setpoint_readback is None:
+        leaving_non_normal = boiler.preset is not Preset.NORMAL
+        if not leaving_non_normal and boiler.setpoint_readback is None:
             return _reject("无法读取当前出水设定回读，无法确认", "setpoint_unknown")
-        if not switching and not flow_in_limits(boiler.setpoint_readback, params):
+        if not leaving_non_normal and not flow_in_limits(boiler.setpoint_readback, params):
             return _reject(
                 f"锅炉当前出水设定 {boiler.setpoint_readback}°C 超出配置上下限，不继续常规调节",
                 "setpoint_out_of_range",
@@ -315,7 +305,7 @@ def evaluate(
         return GateDecision(True, reason="上一写操作仍在等待反馈")
 
     desired, hold_reason, alert_reason, alert_key = _desired_action(
-        advice, desired_preset, ctx, boiler, params, state, now,
+        advice, ctx, boiler, params, state, now,
     )
     if not ctx.authorized:
         note = alert_reason or hold_reason or "无需动作"
@@ -334,11 +324,10 @@ def evaluate(
     return GateDecision(True, action=desired, reason=hold_reason)
 
 
-def _unsafe_preset(preset: Preset, readback: float | None, params: dict[str, float]) -> tuple[str, str] | None:
+def _unsafe_normal(readback: float | None, params: dict[str, float]) -> tuple[str, str] | None:
     if readback is not None and flow_in_limits(readback, params):
         return None
-    key = "normal_setpoint_unsafe" if preset is Preset.NORMAL else "preset_setpoint_unsafe"
-    return f"{PRESET_NAMES[preset]}模式原设定 {readback} 未知或超出上下限", key
+    return f"普通模式原设定 {readback} 未知或超出上下限", "normal_setpoint_unsafe"
 
 
 def _burn_guard(
@@ -366,7 +355,6 @@ def _burn_guard(
 
 def _desired_action(
     advice: Advice,
-    desired_preset: Preset | None,
     ctx: GateContext,
     boiler: BoilerSnapshot,
     params: dict[str, float],
@@ -381,13 +369,10 @@ def _desired_action(
         state.burn_defer_since = None
         if not advice.heat_demand:
             return None, "采暖已停止，与建议一致", None, None
-        if boiler.hvac_mode == HVAC_OFF:
-            # 林内从待机开启采暖时进入普通模式
-            action, resume_preset = WriteAction(ActionKind.HVAC_ON), Preset.NORMAL
-        else:
-            resume_preset = desired_preset or Preset.NORMAL
-            action = WriteAction(ActionKind.HVAC_ON, preset=resume_preset)
-        if unsafe := _unsafe_preset(resume_preset, boiler.preset_readback(resume_preset), params):
+        action = WriteAction(ActionKind.HVAC_ON) if boiler.hvac_mode == HVAC_OFF else WriteAction(
+            ActionKind.HVAC_ON, preset=Preset.NORMAL
+        )
+        if unsafe := _unsafe_normal(boiler.normal_setpoint_readback, params):
             return action, None, unsafe[0] + "，不恢复采暖", unsafe[1]
         last_off = _later(state.last_off_at, boiler.mode_changed_at)
         if last_off is None:
@@ -410,9 +395,9 @@ def _desired_action(
         return stop, note, None, None
 
     state.burn_defer_since = None
-    if desired_preset is not None and desired_preset != boiler.preset:
-        action = WriteAction(ActionKind.SET_PRESET, preset=desired_preset)
-        if unsafe := _unsafe_preset(desired_preset, boiler.preset_readback(desired_preset), params):
+    if boiler.preset is not Preset.NORMAL:
+        action = WriteAction(ActionKind.SET_PRESET, preset=Preset.NORMAL)
+        if unsafe := _unsafe_normal(boiler.normal_setpoint_readback, params):
             return action, None, unsafe[0] + "，不切换预设", unsafe[1]
         return action, None, None, None
 
@@ -470,7 +455,6 @@ def record_outcome(
     action: WriteAction,
     success: bool,
     now: datetime,
-    params: dict[str, float],
 ) -> bool:
     """记录执行结果；返回是否因连续失败而刚刚暂停写入。"""
     state.pending = None
@@ -482,7 +466,7 @@ def record_outcome(
             state.last_off_at = now
         return False
     state.consecutive_failures += 1
-    if state.consecutive_failures >= int(params["max_consecutive_failures"]) and not state.writes_paused:
+    if state.consecutive_failures >= MAX_CONSECUTIVE_FAILURES and not state.writes_paused:
         state.writes_paused = True
         return True
     return False

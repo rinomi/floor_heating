@@ -1,4 +1,4 @@
-"""日期时间实体：报告时间范围、手动采暖基线时段（FR-15、FR-17、FR-18）。"""
+"""日期时间实体：报告时间范围（FR-15、FR-18；已移除 FR-17 校准时段）。"""
 
 from __future__ import annotations
 
@@ -10,11 +10,10 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.util import dt as dt_util
 
-from .const import CONF_CALIBRATION_END, CONF_CALIBRATION_START
 from .entity import FloorHeatingEntity
 from .runtime import FloorHeatingRuntime
 
-KEYS = ("report_start", "report_end", CONF_CALIBRATION_START, CONF_CALIBRATION_END)
+KEYS = ("report_start", "report_end")
 
 
 async def async_setup_entry(
@@ -33,21 +32,12 @@ class FHDateTime(FloorHeatingEntity, DateTimeEntity):
     @property
     def native_value(self) -> datetime | None:
         rt = self.runtime
-        if self._key == "report_start":
-            return rt.report_range[0]
-        if self._key == "report_end":
-            return rt.report_range[1]
-        start, end = rt.calibration_period()
-        return start if self._key == CONF_CALIBRATION_START else end
+        return rt.report_range[0] if self._key == "report_start" else rt.report_range[1]
 
     async def async_set_value(self, value: datetime) -> None:
         rt = self.runtime
         value = dt_util.as_local(value)
         if self._key == "report_start":
             await rt.async_set_report_range(value, rt.report_range[1])
-        elif self._key == "report_end":
-            await rt.async_set_report_range(rt.report_range[0], value)
         else:
-            self.hass.config_entries.async_update_entry(
-                rt.entry, options={**rt.entry.options, self._key: value.isoformat()}
-            )
+            await rt.async_set_report_range(rt.report_range[0], value)

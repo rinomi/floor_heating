@@ -14,7 +14,8 @@ from homeassistant.components.recorder.statistics import statistics_during_perio
 from homeassistant.core import HomeAssistant, State
 from homeassistant.util import dt as dt_util
 
-from .core.series import Series
+from .core.series import Series, to_float
+from .core.thermal import CONDITION_CLOUD_MAP
 
 _LOCK_KEY = "floor_heating_history_lock"
 
@@ -76,6 +77,24 @@ def to_series(states: list[State], attribute: str | None = None) -> Series:
         else:
             value = st.state
         out.append((st.last_updated if attribute is not None else st.last_changed, value))
+    out.sort(key=lambda s: s[0])
+    return out
+
+
+def cloud_series(states: list[State]) -> Series:
+    """从天气实体历史提取云量序列（0–100%）：优先读云量属性，缺失按天气状况映射。"""
+    out: Series = []
+    for st in states:
+        val: float | None = None
+        if st.state not in ("unavailable", "unknown"):
+            for key in ("cloud_coverage", "native_cloud_coverage"):
+                v = to_float(st.attributes.get(key))
+                if v is not None and 0.0 <= v <= 100.0:
+                    val = v
+                    break
+            if val is None:
+                val = CONDITION_CLOUD_MAP.get(st.state.lower())
+        out.append((st.last_updated, val))
     out.sort(key=lambda s: s[0])
     return out
 
