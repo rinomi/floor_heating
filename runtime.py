@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from collections import deque
 from collections.abc import Callable
@@ -161,6 +162,7 @@ class FloorHeatingRuntime:
         self.control = ControlState()
         self.gate = GateState()
         self.tracker = RoomSensorTracker(self.room_configs)
+        self._known_room_sig: str = self.room_sensor_signature()
         self.limit_monitor = LimitMonitor()
 
         self.recovered = False
@@ -219,6 +221,16 @@ class FloorHeatingRuntime:
     @property
     def room_configs(self) -> list[RoomSensorConfig]:
         return [RoomSensorConfig.from_dict(d) for d in self.cfg.get(CONF_ROOM_SENSORS, [])]
+
+    def room_sensor_signature(self) -> str:
+        """参与控制的室温传感器与权重指纹；变更时自动按新口径重建 60 天特征库。"""
+        ctrl = [
+            [c.entity_id, round(float(c.weight), 4)]
+            for c in self.room_configs
+            if c.role == ROLE_CONTROL and c.weight > 0
+        ]
+        ctrl.sort(key=lambda item: item[0])
+        return json.dumps(ctrl, separators=(",", ":"))
 
     def entity(self, key: str) -> str | None:
         return self.cfg.get(key) or None
@@ -449,8 +461,15 @@ class FloorHeatingRuntime:
         self._known_params = new
         self.tracker.update_configs(self.room_configs)
         self._subscribe_entities()
+        new_sig = self.room_sensor_signature()
+        sig_changed = new_sig != self._known_room_sig
+        self._known_room_sig = new_sig
         await self._save(now)
         self._refresh_view()
+        if sig_changed:
+            from .jobs import async_rebuild_thermal_model
+
+            self._spawn(async_rebuild_thermal_model(self), "rebuild_model")
 
     # ---------------------------------------------------------------- 参数版本
 
@@ -614,8 +633,14 @@ class FloorHeatingRuntime:
         self._last_valid_advice_at = None
         await self._save(now)
 
-        # 若已有有效 rc2_v1 模型，用最近历史回放观测器；否则后台尝试从 Recorder 自动建立首个模型
-        if self._valid_model() is not None:
+        # 若 60 天历史库记录的传感器指纹与当前配置不同，后台按新口径重建特征库与模型；
+        # 否则若已有有效 rc2_v1 模型，用最近历史回放观测器；无模型时自动建立首个模型
+        _, stored_sig = await self.history_store.async_load()
+        if stored_sig is not None and stored_sig != self.room_sensor_signature():
+            from .jobs import async_rebuild_thermal_model
+
+            self._spawn(async_rebuild_thermal_model(self), "rebuild_model")
+        elif self._valid_model() is not None:
             await self._replay_observer(now)
         elif not self._model_bootstrap_tried:
             from .jobs import async_ensure_thermal_model

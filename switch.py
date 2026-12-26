@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from homeassistant.components.switch import SwitchEntity
+from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
@@ -34,6 +35,8 @@ class FHSwitch(FloorHeatingEntity, SwitchEntity):
         super().__init__(runtime, key)
         self._key = key
         self.entity_id = f"switch.floor_heating_{key}"
+        if key == SWITCH_MODEL_UPDATE:
+            self._attr_entity_category = EntityCategory.CONFIG
 
     @property
     def is_on(self) -> bool:

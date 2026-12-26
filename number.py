@@ -41,7 +41,7 @@ class FHTargetNumber(FloorHeatingEntity, NumberEntity):
     def native_value(self) -> float:
         return self.runtime.params[self._key]
 
-    async def async_set_value(self, value: float) -> None:
+    async def async_set_native_value(self, value: float) -> None:
         rt = self.runtime
         params = coerce_params({**rt.params, self._key: round(value, 1)})
         if problems := validate_params(params):

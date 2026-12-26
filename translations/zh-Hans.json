@@ -237,7 +237,7 @@
         "name": "心跳"
       },
       "room_temperature": {
-        "name": "控制室温"
+        "name": "加权控制室温"
       },
       "target": {
         "name": "目标室温"

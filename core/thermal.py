@@ -346,6 +346,46 @@ def build_forecast_sequences(
     return t_seq, s_seq
 
 
+def _clean_sensor_spikes(
+    values: Sequence[float | None],
+    *,
+    step_limit: float = 1.2,
+    median_dev: float = 1.2,
+    half_win: int = 24,
+) -> list[float | None]:
+    """剔除单传感器装电池/手握等瞬时非物理尖峰，避免污染热模型拟合。
+
+    1) 相邻 5 分钟跳变超 step_limit 的点标记为异常；
+    2) 相对前后 ±2h 滑动中位数偏离超 median_dev 的瞬态尖峰标记为异常。
+    """
+    n = len(values)
+    out = list(values)
+    bad = [False] * n
+    prev_v: float | None = None
+    for i, v in enumerate(out):
+        if v is None:
+            continue
+        if prev_v is not None and abs(v - prev_v) > step_limit:
+            bad[i] = True
+            # 若下一步未回到旧水平，保持 prev_v 不被尖峰带偏
+            continue
+        prev_v = v
+
+    for i, v in enumerate(out):
+        if v is None or bad[i]:
+            continue
+        lo = max(0, i - half_win)
+        hi = min(n, i + half_win + 1)
+        neigh = [out[j] for j in range(lo, hi) if out[j] is not None and not bad[j]]
+        if len(neigh) >= 6:
+            neigh.sort()
+            med = neigh[len(neigh) // 2]
+            if abs(v - med) > median_dev:
+                bad[i] = True
+
+    return [None if b else v for v, b in zip(out, bad)]
+
+
 def build_data(
     start: datetime,
     end: datetime,
@@ -363,7 +403,11 @@ def build_data(
     if not points:
         return None
     room = weighted_room(
-        {eid: (w, resample(s, points)) for eid, (w, s) in room_sensors.items()}, len(points)
+        {
+            eid: (w, _clean_sensor_spikes(resample(s, points)))
+            for eid, (w, s) in room_sensors.items()
+        },
+        len(points),
     )
     t_out = _fill(resample(outdoor, points))
     first = next((i for i, v in enumerate(t_out) if v is not None), None)

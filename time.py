@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import time
 
 from homeassistant.components.time import TimeEntity
+from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
@@ -26,6 +27,7 @@ class FHScheduleTime(FloorHeatingEntity, TimeEntity):
     def __init__(self, runtime: FloorHeatingRuntime, key: str) -> None:
         super().__init__(runtime, key)
         self._key = key
+        self._attr_entity_category = EntityCategory.CONFIG
 
     @property
     def native_value(self) -> time:

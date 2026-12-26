@@ -148,7 +148,7 @@ SENSORS: tuple[FHSensorDescription, ...] = (
         attrs_fn=lambda rt: {"advice": rt.last_advice.as_dict()} if rt.last_advice else {},
     ),
     FHSensorDescription(
-        key="last_execution",
+        key="last_execution", entity_category=EntityCategory.DIAGNOSTIC,
         value_fn=lambda rt: rt.exec_label(),
         attrs_fn=lambda rt: rt.last_execution.as_dict() if rt.last_execution else {},
     ),
@@ -167,12 +167,12 @@ SENSORS: tuple[FHSensorDescription, ...] = (
                              "min_interval_min": int(rt.params["rinnai_min_write_interval"])},
     ),
     FHSensorDescription(
-        key="report",
+        key="report", entity_category=EntityCategory.DIAGNOSTIC,
         value_fn=lambda rt: rt.report.get("status"),
         attrs_fn=lambda rt: rt.report,
     ),
     FHSensorDescription(
-        key="report_error",
+        key="report_error", entity_category=EntityCategory.DIAGNOSTIC,
         value_fn=lambda rt: (rt.report.get("error") or "—")[:250],
     ),
     FHSensorDescription(

@@ -237,7 +237,7 @@
         "name": "Heartbeat"
       },
       "room_temperature": {
-        "name": "Control room temperature"
+        "name": "Weighted control room temperature"
       },
       "target": {
         "name": "Target room temperature"

@@ -121,23 +121,38 @@ class ThermalHistoryStore:
             hass, HISTORY_STORAGE_VERSION, f"{DOMAIN}.{entry_id}.history"
         )
 
-    async def async_load_rows(self) -> list[list[Any]]:
+    async def async_load(self) -> tuple[list[list[Any]], str | None]:
+        """读取 60 天特征行与对应的控制传感器配置指纹。"""
         try:
             loaded = await self._store.async_load()
         except Exception:  # noqa: BLE001
             _LOGGER.exception("读取热模型 60 天特征库失败，将从 Recorder 重新构建")
-            return []
+            return [], None
         if isinstance(loaded, dict) and isinstance(loaded.get("rows"), list):
-            return loaded["rows"]
-        return []
+            sig = loaded.get("sensor_signature")
+            return loaded["rows"], (str(sig) if isinstance(sig, str) else None)
+        return [], None
 
-    async def async_save_rows(self, rows: list[list[Any]], updated_at: datetime) -> str | None:
+    async def async_load_rows(self) -> list[list[Any]]:
+        rows, _ = await self.async_load()
+        return rows
+
+    async def async_save_rows(
+        self,
+        rows: list[list[Any]],
+        updated_at: datetime,
+        *,
+        sensor_signature: str | None = None,
+    ) -> str | None:
         try:
-            await self._store.async_save({
+            payload: dict[str, Any] = {
                 "updated_at": updated_at.isoformat(),
                 "count": len(rows),
                 "rows": rows,
-            })
+            }
+            if sensor_signature is not None:
+                payload["sensor_signature"] = sensor_signature
+            await self._store.async_save(payload)
         except Exception as err:  # noqa: BLE001
             _LOGGER.exception("保存热模型 60 天特征库失败")
             return f"保存热模型 60 天特征库失败：{err}"

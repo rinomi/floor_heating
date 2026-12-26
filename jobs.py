@@ -113,6 +113,24 @@ async def async_ensure_thermal_model(runtime: FloorHeatingRuntime) -> None:
         runtime._refresh_view()
 
 
+async def async_rebuild_thermal_model(runtime: FloorHeatingRuntime) -> None:
+    """控制室温传感器或权重变更后，按新口径重建 60 天特征库并重新拟合模型与观测器。"""
+    async with runtime._job_lock:
+        now = dt_util.now()
+        try:
+            msg = await _thermal_update(
+                runtime, now, allow_update=True, score_yesterday=False, force_rebuild=True
+            )
+            runtime._record(now, EVENT_DAILY, f"控制传感器配置变更，已按新口径重建特征库：{msg}",
+                            {"rebuild": True, "signature": runtime.room_sensor_signature()})
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.warning("控制传感器变更后重建热模型失败：%s", err)
+            runtime._record(now, EVENT_DAILY, f"控制传感器变更后重建热模型失败：{err}", {"error": str(err)})
+        await runtime._save(now)
+        runtime._refresh_view()
+    await runtime.async_run_cycle()
+
+
 # ---------------------------------------------------------------- 每日汇总与热模型更新（06:30）
 
 async def async_daily_analysis(runtime: FloorHeatingRuntime, scheduled: bool = False) -> dict[str, Any]:
@@ -231,14 +249,22 @@ async def _thermal_update(
     *,
     allow_update: bool,
     score_yesterday: bool,
+    force_rebuild: bool = False,
 ) -> str:
     """每日归档 60 天独立 5 分钟特征库、评分昨日计划预测、并在三道护栏保护下更新 2 状态 RC 模型。"""
     end = dt_util.start_of_local_day(now)
     until = end + ((now - end) // thermal.GRID_STEP) * thermal.GRID_STEP
     raw_start = history.raw_history_start(runtime.hass, now) + timedelta(hours=1)
-    existing_rows = await runtime.history_store.async_load_rows()
-    # 首次无历史库时尽可能拉满 Recorder 保留期；已有历史库时拉最近 2 天补齐即可
-    lookback = timedelta(days=2) if existing_rows else timedelta(days=14)
+    cur_sig = runtime.room_sensor_signature()
+    existing_rows, stored_sig = await runtime.history_store.async_load()
+    sig_mismatch = bool(existing_rows and stored_sig is not None and stored_sig != cur_sig)
+    rebuilding = force_rebuild or sig_mismatch
+    if rebuilding:
+        existing_rows = []
+        # 传感器口径切换后清空旧口径未评分计划，避免新旧口径错配打分
+        runtime.store.data["plan_predictions"] = []
+    # 首次无历史库或传感器口径重建时拉满 Recorder 保留期；日常增量仅拉最近 2 天补齐
+    lookback = timedelta(days=14) if (rebuilding or not existing_rows) else timedelta(days=2)
     start = max(
         end - lookback,
         end - ((end - raw_start) // thermal.GRID_STEP) * thermal.GRID_STEP,
@@ -277,7 +303,10 @@ async def _thermal_update(
     if recent_data is not None:
         new_rows = thermal.pack_rows(recent_data)
         merged_rows = thermal.merge_history_rows(existing_rows, new_rows, now, thermal.HISTORY_KEEP_DAYS)
-        if err := await runtime.history_store.async_save_rows(merged_rows, now):
+        if err := await runtime.history_store.async_save_rows(merged_rows, now, sensor_signature=cur_sig):
+            runtime._alert("store_error", err, "store")
+    elif rebuilding:
+        if err := await runtime.history_store.async_save_rows([], now, sensor_signature=cur_sig):
             runtime._alert("store_error", err, "store")
 
     full_data = await runtime.hass.async_add_executor_job(
@@ -305,8 +334,8 @@ async def _thermal_update(
                 {"thermal_test": scored},
             )
 
-    # 2) 若关闭了「每日自动更新模型」且已有有效模型，冻结参数不更新
-    existing_model = runtime._valid_model()
+    # 2) 若关闭了「每日自动更新模型」且已有有效模型（且非传感器口径重建），冻结参数不更新
+    existing_model = None if rebuilding else runtime._valid_model()
     if not allow_update and existing_model is not None:
         msg = "已关闭「每日自动更新模型」，保留当前模型参数"
         th["last_update"] = msg
