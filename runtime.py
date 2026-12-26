@@ -304,6 +304,8 @@ class FloorHeatingRuntime:
 
     @callback
     def _analysis_timer(self, _now: datetime) -> None:
+        if not self.switch_on(SWITCH_SEASON):
+            return
         from . import jobs
 
         # 每天 06:30 固定汇总指标、归档 60 天特征库并评分；是否更新模型参数由 SWITCH_MODEL_UPDATE 控制

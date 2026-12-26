@@ -61,6 +61,8 @@ CLEAR_CLOUD_MAX = 30.0
 BURNING_STATES = ("Burning", "燃烧中", "32")
 DUTY_MODE_MIN_POINTS = 36
 MIN_TRAIN_POINTS = timedelta(days=3) // GRID_STEP
+MIN_UPDATE_POINTS = timedelta(days=14) // GRID_STEP
+MIN_HEAT_FRACTION = 0.05
 HISTORY_KEEP_DAYS = 60
 PLAN_HORIZON_STEPS = 144  # 12 小时 (144 × 5min)
 
@@ -120,6 +122,23 @@ class ThermalData:
             self.mode[:end] if self.mode is not None else None,
             self.cloud[:end] if self.cloud is not None else None,
         )
+
+
+def has_sufficient_heating(
+    data: ThermalData,
+    min_fraction: float = MIN_HEAT_FRACTION,
+) -> bool:
+    """检查有效室温样本中的供暖时长占比是否达到门槛，避免用纯未供暖数据拟合加热参数。"""
+    src = data.demand if data.demand is not None else data.heat
+    n_valid = 0
+    n_heat = 0
+    for i, rm in enumerate(data.room):
+        if rm is None:
+            continue
+        n_valid += 1
+        if src[i] > 0:
+            n_heat += 1
+    return n_valid > 0 and (n_heat / n_valid) >= min_fraction
 
 
 @dataclass

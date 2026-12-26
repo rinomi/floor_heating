@@ -43,6 +43,7 @@ from .const import (
     RINNAI_PRESETS,
     SCHEDULE_DEFAULTS,
     SWITCH_MODEL_UPDATE,
+    SWITCH_SEASON,
 )
 from .core import thermal
 from .core.analysis import AnalysisInputs, summarize
@@ -136,6 +137,11 @@ async def async_rebuild_thermal_model(runtime: FloorHeatingRuntime) -> None:
 async def async_daily_analysis(runtime: FloorHeatingRuntime, scheduled: bool = False) -> dict[str, Any]:
     if runtime._job_lock.locked():
         return {"error": "已有分析或报告任务在运行"}
+    if scheduled and not runtime.switch_on(SWITCH_SEASON):
+        now = dt_util.now()
+        msg = "采暖季总控已关闭，跳过每日归档与模型更新"
+        runtime.store.data.setdefault("thermal", {})["last_update"] = msg
+        return {"at": now.isoformat(), "message": msg, "thermal": msg}
     async with runtime._job_lock:
         now = dt_util.now()
         try:
@@ -231,6 +237,17 @@ def _fit_and_validate(
     prev_params: tuple[float, ...] | None,
     prev_duty: dict[str, Any] | None,
 ) -> tuple[thermal.FitResult | None, thermal.ValidationOutcome]:
+    valid_n = sum(1 for v in full_data.room if v is not None)
+    if prev_params is not None and valid_n < thermal.MIN_UPDATE_POINTS:
+        return None, thermal.ValidationOutcome(
+            False,
+            f"已有稳定模型，需累计至少 14 天有效数据再更新（当前 {valid_n / 288:.1f} 天）",
+        )
+    if not thermal.has_sufficient_heating(full_data):
+        return None, thermal.ValidationOutcome(
+            False,
+            "训练样本有效供暖时长占比不足 5%，跳过更新以防参数失真",
+        )
     fit_res = thermal.fit(
         full_data,
         start=prev_params,
@@ -252,6 +269,10 @@ async def _thermal_update(
     force_rebuild: bool = False,
 ) -> str:
     """每日归档 60 天独立 5 分钟特征库、评分昨日计划预测、并在三道护栏保护下更新 2 状态 RC 模型。"""
+    if not force_rebuild and not runtime.switch_on(SWITCH_SEASON):
+        msg = "采暖季总控已关闭，跳过特征库归档与模型更新"
+        runtime.store.data.setdefault("thermal", {})["last_update"] = msg
+        return msg
     end = dt_util.start_of_local_day(now)
     until = end + ((now - end) // thermal.GRID_STEP) * thermal.GRID_STEP
     raw_start = history.raw_history_start(runtime.hass, now) + timedelta(hours=1)
