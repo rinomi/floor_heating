@@ -148,6 +148,16 @@ SENSORS: tuple[FHSensorDescription, ...] = (
         attrs_fn=lambda rt: {"advice": rt.last_advice.as_dict()} if rt.last_advice else {},
     ),
     FHSensorDescription(
+        key="next_control",
+        value_fn=lambda rt: rt.next_control_summary()[0],
+        attrs_fn=lambda rt: rt.next_control_summary()[1],
+    ),
+    FHSensorDescription(
+        key="recent_control",
+        value_fn=lambda rt: rt.recent_control_summary()[0],
+        attrs_fn=lambda rt: rt.recent_control_summary()[1],
+    ),
+    FHSensorDescription(
         key="last_execution", entity_category=EntityCategory.DIAGNOSTIC,
         value_fn=lambda rt: rt.exec_label(),
         attrs_fn=lambda rt: rt.last_execution.as_dict() if rt.last_execution else {},

@@ -251,6 +251,12 @@
       "advised_flow": {
         "name": "建议出水温度"
       },
+      "next_control": {
+        "name": "预计下次调控"
+      },
+      "recent_control": {
+        "name": "最近调控记录"
+      },
       "last_execution": {
         "name": "最后执行结果"
       },

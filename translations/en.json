@@ -251,6 +251,12 @@
       "advised_flow": {
         "name": "Advised flow temperature"
       },
+      "next_control": {
+        "name": "Next scheduled control"
+      },
+      "recent_control": {
+        "name": "Recent control history"
+      },
       "last_execution": {
         "name": "Last execution"
       },

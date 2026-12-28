@@ -97,6 +97,7 @@ from .core.gate import (
     FeedbackStatus,
     GateContext,
     GateState,
+    PRESET_NAMES,
     Preset,
     WriteAction,
     check_feedback,
@@ -1365,6 +1366,14 @@ class FloorHeatingRuntime:
                 old_flow=before.setpoint_readback, new_flow=action.value, old_mode=before.hvac_mode,
                 error=str(err) or type(err).__name__,
             )
+            self._record_control_history(
+                now, action, ExecStatus.CALL_FAILED,
+                old_flow=before.setpoint_readback, new_flow=action.value,
+                old_preset=str(before.preset) if before.preset else None,
+                new_preset=str(action.preset) if action.preset else None,
+                reason=advice.reason,
+                error=str(err) or type(err).__name__,
+            )
             msg = f"{action.describe()} 调用失败：{err}；不自动重试，至少等待 P-15 后按最新状态再评估"
             self._alert("exec_failed", msg, "exec")
             self._record(now, EVENT_EXECUTION, msg, {"result": self.last_execution.as_dict()})
@@ -1450,9 +1459,26 @@ class FloorHeatingRuntime:
             text = (f"{prefix}{mode_label_cn(r.get('mode'))}模式，室外 {self._num(r.get('t_out'))}°C，"
                     f"室温 {self._num(r.get('room'))}°C，目标 {self._num(r.get('target'))}°C，"
                     f"{change}（参数 {self.param_version}，已回读确认）")
+            self._record_control_history(
+                now, action, ExecStatus.CONFIRMED,
+                old_flow=pending.get("old_flow"),
+                new_flow=boiler.setpoint_readback,
+                old_preset=pending.get("old_preset"),
+                new_preset=str(boiler.preset) if boiler.preset else None,
+                reason=r,
+            )
             self._record(now, EVENT_EXECUTION, text, {"result": self.last_execution.as_dict()})
         else:
             msg = f"{action.describe()} 回读超时，未确认执行；不自动重试，至少等待 P-15 后再评估"
+            self._record_control_history(
+                now, action, ExecStatus.FEEDBACK_TIMEOUT,
+                old_flow=pending.get("old_flow"),
+                new_flow=pending.get("value"),
+                old_preset=pending.get("old_preset"),
+                new_preset=pending.get("preset"),
+                reason=r,
+                error="设备回读超时，未确认执行",
+            )
             self._alert("exec_timeout", msg, "exec")
             if self.status == STATUS_RUNNING:
                 self.status = STATUS_PAUSED_FAULT
@@ -1521,6 +1547,136 @@ class FloorHeatingRuntime:
             last_analysis=self.store.data.get("last_analysis"),
         )
         self._dispatch()
+
+    def _record_control_history(
+        self,
+        now: datetime,
+        action: WriteAction,
+        status: ExecStatus,
+        *,
+        old_flow: float | None,
+        new_flow: float | int | None,
+        old_preset: str | None,
+        new_preset: str | None,
+        reason: dict[str, Any],
+        error: str | None = None,
+    ) -> None:
+        if action.kind is ActionKind.SET_FLOW:
+            summary = f"出水 {self._num(old_flow)}→{action.value}°C"
+        elif action.preset is not None:
+            name = PRESET_NAMES[action.preset]
+            if action.kind is ActionKind.HVAC_OFF:
+                summary = f"切{name}停供"
+            elif action.kind is ActionKind.HVAC_ON:
+                summary = f"恢复{name}模式"
+            else:
+                summary = f"预设切为{name}模式"
+        elif action.kind is ActionKind.HVAC_ON:
+            summary = "开启采暖"
+        else:
+            summary = "关闭采暖"
+        status_label = {
+            ExecStatus.CONFIRMED: "已确认",
+            ExecStatus.CALL_FAILED: "调用失败",
+            ExecStatus.FEEDBACK_TIMEOUT: "回读超时",
+        }.get(status, EXEC_STATUS_LABELS[status])
+        self.store.add_control_history({
+            "at": now.isoformat(),
+            "action": str(action.kind),
+            "summary": summary,
+            "status": str(status),
+            "status_label": status_label,
+            "old_flow": old_flow,
+            "new_flow": new_flow,
+            "old_preset": old_preset,
+            "new_preset": new_preset,
+            "mode": reason.get("mode"),
+            "room": reason.get("room"),
+            "target": reason.get("target"),
+            "t_out": reason.get("t_out"),
+            "error": error,
+        })
+
+    def next_control_summary(self) -> tuple[str, dict[str, Any]]:
+        if self.status == STATUS_SEASON_OFF:
+            return "采暖季已关闭", {
+                "next_action_at": None,
+                "next_action": None,
+                "next_flow": None,
+                "reason": "采暖季总控已关闭",
+            }
+        plan = (self.view.get("thermal") or {}).get("plan")
+        if not plan:
+            return "等待热模型规划", {
+                "next_action_at": None,
+                "next_action": None,
+                "next_flow": None,
+                "reason": None,
+            }
+        prefix = "暂停中 · " if self.status == STATUS_MANUAL else ""
+        next_at_raw = plan.get("next_action_at")
+        next_action = plan.get("next_action")
+        next_flow = plan.get("next_flow")
+        reason = plan.get("next_reason")
+        if not next_at_raw or not next_action:
+            return f"{prefix}12 小时内维持当前状态"[:250], {
+                "next_action_at": None,
+                "next_action": None,
+                "next_flow": None,
+                "reason": "未来 12 小时内无需启停或调温",
+            }
+        next_at = dt_util.parse_datetime(next_at_raw)
+        now_local = dt_util.as_local(dt_util.now())
+        if next_at is not None:
+            target_local = dt_util.as_local(next_at)
+            if (target_local - now_local).total_seconds() <= 60:
+                when = "即将"
+            elif target_local.date() == now_local.date():
+                when = f"今日 {target_local.strftime('%H:%M')}"
+            elif target_local.date() == (now_local + timedelta(days=1)).date():
+                when = f"明日 {target_local.strftime('%H:%M')}"
+            else:
+                when = target_local.strftime("%m-%d %H:%M")
+        else:
+            when = str(next_at_raw)
+        if next_action == "start_heat":
+            act_text = f"恢复供暖 {next_flow}°C" if next_flow is not None else "恢复供暖"
+        elif next_action == "stop_heat":
+            act_text = "停止供暖"
+        elif next_action == "set_flow":
+            act_text = f"调温至 {next_flow}°C" if next_flow is not None else "调整出水温度"
+        else:
+            act_text = str(next_action)
+        return f"{prefix}{when} {act_text}"[:250], {
+            "next_action_at": next_at_raw,
+            "next_action": next_action,
+            "next_flow": next_flow,
+            "reason": reason,
+        }
+
+    def recent_control_summary(self) -> tuple[str, dict[str, Any]]:
+        hist = self.store.data.get("control_history") or []
+        if not hist:
+            return "暂无调控记录", {"count": 0, "last": None, "history": []}
+        latest = hist[-1]
+        at_raw = latest.get("at")
+        at_dt = dt_util.parse_datetime(at_raw) if at_raw else None
+        if at_dt is not None:
+            at_local = dt_util.as_local(at_dt)
+            now_local = dt_util.as_local(dt_util.now())
+            t_str = (
+                at_local.strftime("%H:%M")
+                if at_local.date() == now_local.date()
+                else at_local.strftime("%m-%d %H:%M")
+            )
+        else:
+            t_str = ""
+        text = f"{t_str} {latest.get('summary', '')}（{latest.get('status_label', '')}）".strip()
+        return text[:250], {
+            "count": len(hist),
+            "last": latest,
+            "history": list(reversed(hist)),
+        }
 
     def exec_label(self) -> str | None:
         r = self.last_execution

@@ -20,6 +20,7 @@ AUDIT_KEEP = timedelta(days=10)
 AUDIT_MAX = 6000
 PARAM_HISTORY_MAX = 200
 PLAN_PREDICTIONS_MAX = 700  # 约 14 天 × 每 30 分钟一条
+CONTROL_HISTORY_MAX = 20
 
 
 class FloorHeatingStore:
@@ -40,6 +41,7 @@ class FloorHeatingStore:
         self.data = loaded if isinstance(loaded, dict) else {}
         self.data.setdefault("audit", [])
         self.data.setdefault("param_versions", [])
+        self.data.setdefault("control_history", [])
         return self.data
 
     async def async_save(self, *, stamp: bool = True) -> str | None:
@@ -101,6 +103,13 @@ class FloorHeatingStore:
         })
         del self.param_versions[:-PARAM_HISTORY_MAX]
         return version
+
+    # ---------------------------------------------------------------- 真实调控流水
+
+    def add_control_history(self, record: dict[str, Any]) -> None:
+        items: list[dict[str, Any]] = self.data.setdefault("control_history", [])
+        items.append(record)
+        del items[:-CONTROL_HISTORY_MAX]
 
     # ---------------------------------------------------------------- 在线决策计划预测日志
 

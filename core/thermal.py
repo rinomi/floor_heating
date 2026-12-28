@@ -977,6 +977,10 @@ class PlanResult:
     pred_at_arrival: float | None = None
     arrival_at: datetime | None = None
     arrival_target: float | None = None
+    next_action_at: datetime | None = None
+    next_action: str | None = None
+    next_flow: int | None = None
+    next_reason: str | None = None
     cost: float = 0.0
 
     def as_dict(self) -> dict[str, Any]:
@@ -992,6 +996,10 @@ class PlanResult:
             "pred_at_arrival": round(self.pred_at_arrival, 2) if self.pred_at_arrival is not None else None,
             "arrival_at": self.arrival_at.isoformat() if self.arrival_at else None,
             "arrival_target": self.arrival_target,
+            "next_action_at": self.next_action_at.isoformat() if self.next_action_at else None,
+            "next_action": self.next_action,
+            "next_flow": self.next_flow,
+            "next_reason": self.next_reason,
         }
 
 
@@ -1069,6 +1077,7 @@ class ThermalPolicy:
         best_cost = float("inf")
         best_tuple: tuple[bool, int, int, int] = (True, max(flow_min, min(flow_max, cur_flow)), 0, cur_flow)
         best_preds: tuple[float, float, float, float | None] = (self.state[1], self.state[1], self.state[1], None)
+        best_stop_k: int | None = None
 
         for cand in candidates:
             first_heat, first_flow, start_k, later_flow = cand
@@ -1076,6 +1085,7 @@ class ThermalPolicy:
             cost = 0.0
             p2 = p4 = p6 = xf[1]
             p_arr: float | None = None
+            stop_k: int | None = None
 
             for k in range(eval_steps):
                 if not first_heat:
@@ -1088,6 +1098,9 @@ class ThermalPolicy:
                     else:
                         on_k = True
                         fl_k = first_flow
+
+                if first_heat and not on_k and stop_k is None:
+                    stop_k = k
 
                 h_k = self.duty if on_k else 0.0
                 s_k = float(fl_k) if on_k else 0.0
@@ -1132,8 +1145,9 @@ class ThermalPolicy:
                 best_cost = cost
                 best_tuple = cand
                 best_preds = (p2, p4, p6, p_arr)
+                best_stop_k = stop_k
 
-        want_heat, want_flow = best_tuple[0], best_tuple[1]
+        want_heat, want_flow, best_start_k, best_later_flow = best_tuple
         preheating = bool(
             want_heat
             and rise_idx is not None
@@ -1143,6 +1157,44 @@ class ThermalPolicy:
                 or (rise_idx <= 48 and room_mean < target_seq[rise_idx] - 0.3)
             )
         )
+        mode_cn = {Mode.COMFORT: "舒适", Mode.SLEEP: "睡眠", Mode.AWAY: "离家"}
+        next_action_at: datetime | None = None
+        next_action: str | None = None
+        next_flow: int | None = None
+        next_reason: str | None = None
+        if want_heat and not cur_heating:
+            next_action_at = self.now
+            next_action = "start_heat"
+            next_flow = want_flow
+            next_reason = (
+                f"为 {next_rise_info[0].strftime('%H:%M')} 达到 {next_rise_info[2]:g}°C 提前预热"
+                if preheating and next_rise_info is not None
+                else f"当前{mode_cn[cur_mode]}时段需恢复供暖"
+            )
+        elif not want_heat and cur_heating:
+            next_action_at = self.now
+            next_action = "stop_heat"
+            next_reason = f"当前{mode_cn[cur_mode]}时段预计无需继续供暖"
+        elif want_heat and cur_heating and want_flow != cur_flow:
+            next_action_at = self.now
+            next_action = "set_flow"
+            next_flow = want_flow
+            next_reason = f"建议出水温度由 {cur_flow}°C 调整为 {want_flow}°C"
+        elif not want_heat and best_start_k < eval_steps:
+            next_action_at = self.now + GRID_STEP * best_start_k
+            next_action = "start_heat"
+            next_flow = best_later_flow
+            if next_rise_info is not None and rise_idx is not None and best_start_k < rise_idx:
+                next_reason = f"为 {next_rise_info[0].strftime('%H:%M')} 达到 {next_rise_info[2]:g}°C 提前预热"
+            elif next_rise_info is not None:
+                next_reason = f"{next_rise_info[0].strftime('%H:%M')} 恢复供暖（目标 {next_rise_info[2]:g}°C）"
+            else:
+                next_reason = "预计恢复供暖"
+        elif want_heat and best_stop_k is not None:
+            next_action_at = self.now + GRID_STEP * best_stop_k
+            next_action = "stop_heat"
+            next_reason = f"进入{mode_cn[mode_seq[best_stop_k]]}时段，预计停止供暖"
+
         arr_at = next_rise_info[0] if next_rise_info else None
         arr_mode = next_rise_info[1] if next_rise_info else None
         arr_goal = next_rise_info[2] if next_rise_info else None
@@ -1158,5 +1210,9 @@ class ThermalPolicy:
             pred_at_arrival=best_preds[3],
             arrival_at=arr_at,
             arrival_target=arr_goal,
+            next_action_at=next_action_at,
+            next_action=next_action,
+            next_flow=next_flow,
+            next_reason=next_reason,
             cost=round(best_cost, 4),
         )
