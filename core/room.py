@@ -18,6 +18,7 @@ VALID_RANGE = (0.0, 40.0)
 MEAN_WINDOW = timedelta(minutes=20)
 BUFFER_WINDOW = timedelta(minutes=30)
 SLOPE_WINDOW = timedelta(minutes=10)
+BRIEF_UNAVAILABLE_GRACE = timedelta(minutes=10)
 
 
 @dataclass(frozen=True)
@@ -160,6 +161,12 @@ class RoomSensorTracker:
             result, found = value, True
         return result if found else None
 
+    def _last_valid_at(self, entity_id: str) -> datetime | None:
+        for ts, value in reversed(self._samples.get(entity_id, ())):
+            if value is not None:
+                return ts
+        return None
+
     def mean(self, entity_id: str, now: datetime, window: timedelta = MEAN_WINDOW) -> float | None:
         """时间加权均值；要求样本覆盖窗口起点，且有效时长不少于窗口一半。"""
         buf = list(self._samples.get(entity_id, ()))
@@ -203,7 +210,22 @@ class RoomSensorTracker:
             note = None
 
             if current is None:
-                status = SensorStatus.INVALID
+                brief_offline = False
+                if reading.value is None and mean is not None:
+                    if reading.last_changed is not None:
+                        elapsed = now - reading.last_changed
+                        brief_offline = timedelta(0) <= elapsed <= BRIEF_UNAVAILABLE_GRACE
+                    else:
+                        last_valid = self._last_valid_at(eid)
+                        brief_offline = (
+                            last_valid is not None
+                            and timedelta(0) <= now - last_valid <= BRIEF_UNAVAILABLE_GRACE
+                        )
+                if brief_offline:
+                    status = SensorStatus.MONITOR if cfg.role == ROLE_MONITOR else SensorStatus.OK
+                    note = "短暂离线，暂沿用近 20 分钟均值"
+                else:
+                    status = SensorStatus.INVALID
             elif reading.last_changed and now - reading.last_changed > stale_after:
                 status = SensorStatus.STALE
                 if reading.last_reported and now - reading.last_reported > stale_after:
