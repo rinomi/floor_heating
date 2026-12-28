@@ -1069,7 +1069,8 @@ class ThermalPolicy:
             min_wait = max(4, math.ceil((min_off_min + 10) / 5)) if cur_heating else max(4, math.ceil(min_off_min / 5))
             if rise_idx is not None:
                 for wait_k in range(min_wait, min(rise_idx + 1, eval_steps), 6):
-                    candidates.append((False, flow_min, wait_k, flow_max))
+                    for fl in range(flow_min, flow_max + 1):
+                        candidates.append((False, flow_min, wait_k, fl))
                 candidates.append((False, flow_min, eval_steps, flow_max))
             else:
                 candidates.append((False, flow_min, eval_steps, flow_min))
