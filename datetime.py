@@ -27,7 +27,7 @@ class FHDateTime(FloorHeatingEntity, DateTimeEntity):
     def __init__(self, runtime: FloorHeatingRuntime, key: str) -> None:
         super().__init__(runtime, key)
         self._key = key
-        self._attr_entity_category = EntityCategory.CONFIG
+        self._attr_entity_category = EntityCategory.DIAGNOSTIC
 
     @property
     def native_value(self) -> datetime | None:

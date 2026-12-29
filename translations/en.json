@@ -310,10 +310,10 @@
     },
     "datetime": {
       "report_start": {
-        "name": "Report start"
+        "name": "Report 1: Start"
       },
       "report_end": {
-        "name": "Report end"
+        "name": "Report 2: End"
       }
     },
     "switch": {
