@@ -1409,6 +1409,7 @@ class FloorHeatingRuntime:
         if self._pending_timer:
             self._pending_timer()
         self._pending_timer = async_call_later(self.hass, timeout + timedelta(seconds=1), self._pending_timeout)
+        self._check_pending(dt_util.now())
         await self._save(now)
 
     @callback

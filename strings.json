@@ -91,7 +91,7 @@
           "comfort_tolerance": "Allowed shortfall at arrival and restart offset after comfort overheating; default 0.5 °C.",
           "arrival_grace": "Grace period after target time to reach full target; default 60 min.",
           "sensor_stale_hours": "Room sensor reading unchanged for this long is masked and reported.",
-          "rinnai_min_write_interval": "Account protection: minimum interval between any two boiler writes; not below 20 min.",
+          "rinnai_min_write_interval": "Account protection: minimum interval between any two boiler writes; not below 5 min.",
           "rinnai_max_writes_per_day": "Account protection: maximum boiler writes per rolling 24 h; not above 24."
         }
       },
