@@ -235,7 +235,14 @@ def _summarize_day(day, idx, room, t_out, gas, target, mode, demand,
     overs = [
         room[i] - target[i]
         for k, i in enumerate(idx)
-        if room[i] is not None and target[i] is not None and excluded[k] is None
+        if room[i] is not None
+        and target[i] is not None
+        and excluded[k] is None
+        and (
+            (mode[i] or "").startswith("preheat")
+            or mode[i] == "comfort"
+            or demand[i] is True
+        )
     ]
     comfort_abs_errs = [
         abs(room[i] - target[i])

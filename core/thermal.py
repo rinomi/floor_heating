@@ -1036,6 +1036,7 @@ class ThermalPolicy:
         cur_flow: int,
         room_mean: float,
         min_off_min: int,
+        min_on_min: int = 30,
         can_write_now: bool = True,
         next_rise_info: tuple[datetime, Mode, float] | None = None,
     ) -> PlanResult:
@@ -1050,19 +1051,42 @@ class ThermalPolicy:
                 rise_idx = k
                 break
 
-        eval_steps = min(horizon, max(72, (rise_idx + 24) if rise_idx is not None else 72))
+        drop_idx = next(
+            (k for k in range(1, min(72, horizon)) if target_seq[k] < cur_target - 0.1),
+            None,
+        )
+        rebound_idx: int | None = None
+        if rise_idx is None and drop_idx is not None:
+            low_tg = target_seq[drop_idx]
+            for k in range(drop_idx + 1, horizon):
+                if target_seq[k] < low_tg - 1e-6:
+                    low_tg = target_seq[k]
+                elif target_seq[k] > low_tg + 0.1:
+                    rebound_idx = k
+                    break
 
-        # 候选策略：(first_heat, first_flow, start_k, later_flow)
+        eval_steps = min(horizon, max(72, (rise_idx + 24) if rise_idx is not None else 72))
+        min_on_steps = max(1, math.ceil(min_on_min / 5))
+
+        # 候选策略：(first_heat, first_flow, switch_k, later_flow)
+        # - first_heat=True: 以 first_flow 供暖，至 switch_k 提前停供（或遇目标下降自动停供）
+        # - first_heat=False: 停供至 switch_k 后以 later_flow 恢复供暖（到点后若再降目标则自动停供）
         candidates: list[tuple[bool, int, int, int]] = [
-            (True, fl, 0, fl) for fl in range(flow_min, flow_max + 1)
+            (True, fl, eval_steps, fl) for fl in range(flow_min, flow_max + 1)
         ]
+        if rise_idx is None and drop_idx is not None and drop_idx <= eval_steps:
+            earliest_stop = 6 if cur_heating else max(6, min_on_steps)
+            for stop_cand_k in range(max(earliest_stop, drop_idx - 36), drop_idx, 6):
+                for fl in range(flow_min, flow_max + 1):
+                    candidates.append((True, fl, stop_cand_k, fl))
 
         allow_coast = False
         if cur_mode in (Mode.AWAY, Mode.SLEEP) and room_mean > cur_target + 0.1:
             allow_coast = True
-        elif rise_idx is None:
-            drop_idx = next((k for k in range(1, min(36, eval_steps)) if target_seq[k] < cur_target - 0.1), None)
-            if drop_idx is not None and room_mean >= cur_target - 0.15:
+        elif rise_idx is None and drop_idx is not None:
+            if (drop_idx <= 36 and room_mean >= cur_target - 0.15) or (
+                drop_idx <= min_on_steps and room_mean >= cur_target - 0.5
+            ):
                 allow_coast = True
 
         if allow_coast:
@@ -1075,13 +1099,16 @@ class ThermalPolicy:
             else:
                 candidates.append((False, flow_min, eval_steps, flow_min))
 
+        comfort_cap = max(max(target_seq[:eval_steps]), cur_target) + 0.25
         best_cost = float("inf")
-        best_tuple: tuple[bool, int, int, int] = (True, max(flow_min, min(flow_max, cur_flow)), 0, cur_flow)
+        best_tuple: tuple[bool, int, int, int] = (
+            True, max(flow_min, min(flow_max, cur_flow)), eval_steps, cur_flow
+        )
         best_preds: tuple[float, float, float, float | None] = (self.state[1], self.state[1], self.state[1], None)
         best_stop_k: int | None = None
 
         for cand in candidates:
-            first_heat, first_flow, start_k, later_flow = cand
+            first_heat, first_flow, switch_k, later_flow = cand
             xf = self.state
             cost = 0.0
             p2 = p4 = p6 = xf[1]
@@ -1089,11 +1116,36 @@ class ThermalPolicy:
             stop_k: int | None = None
 
             for k in range(eval_steps):
+                tg_k = target_seq[k]
+                mk = mode_seq[k]
                 if not first_heat:
-                    on_k = k >= start_k
-                    fl_k = later_flow
+                    if k < switch_k:
+                        on_k = False
+                        fl_k = flow_min
+                    else:
+                        post_rise_drop = (
+                            rise_idx is not None
+                            and k >= rise_idx
+                            and (k - switch_k) >= min_on_steps
+                            and tg_k < target_seq[rise_idx] - 0.3
+                            and xf[1] > tg_k + 0.2
+                        )
+                        if post_rise_drop:
+                            on_k = False
+                            fl_k = flow_min
+                        else:
+                            on_k = True
+                            fl_k = later_flow
                 else:
-                    if target_seq[k] < cur_target - 0.3 and xf[1] > target_seq[k] + 0.2:
+                    must_hold_on = (not cur_heating) and (k < min_on_steps)
+                    ref_tg = (
+                        max(cur_target, target_seq[rise_idx])
+                        if (rise_idx is not None and k >= rise_idx)
+                        else cur_target
+                    )
+                    if not must_hold_on and (
+                        k >= switch_k or (tg_k < ref_tg - 0.3 and xf[1] > tg_k + 0.2)
+                    ):
                         on_k = False
                         fl_k = flow_min
                     else:
@@ -1118,9 +1170,11 @@ class ThermalPolicy:
                 if rise_idx is not None and done == rise_idx:
                     p_arr = tr_k
 
-                tg_k = target_seq[k]
-                mk = mode_seq[k]
-                if rise_idx is not None and rise_idx <= k < rise_idx + 12:
+                if (
+                    rise_idx is not None
+                    and rise_idx <= k < rise_idx + 12
+                    and tg_k >= target_seq[rise_idx] - 1e-6
+                ):
                     w_cold, w_hot, hot_cap = 14.0, 2.0, tg_k + 0.25
                 elif rise_idx is not None and k < rise_idx:
                     w_cold = 2.0 if mk is Mode.SLEEP else 0.5
@@ -1128,9 +1182,14 @@ class ThermalPolicy:
                 elif mk is Mode.COMFORT:
                     w_cold, w_hot, hot_cap = 5.0, 3.0, tg_k + 0.25
                 elif mk is Mode.SLEEP:
-                    w_cold, w_hot, hot_cap = 2.5, 1.5, tg_k + 0.25
+                    w_cold = 2.5
+                    if rise_idx is not None and k > rise_idx and not on_k:
+                        w_hot, hot_cap = 1.5, comfort_cap
+                    else:
+                        w_hot, hot_cap = 1.5, tg_k + 0.25
                 else:
-                    w_cold, w_hot, hot_cap = 0.5, 0.1, tg_k + 0.50
+                    w_cold = 0.5
+                    w_hot, hot_cap = (0.1, tg_k + 0.50) if on_k else (0.1, comfort_cap)
 
                 cold = max(tg_k - tr_k - 0.05, 0.0)
                 hot = max(tr_k - hot_cap, 0.0)
@@ -1149,6 +1208,7 @@ class ThermalPolicy:
                 best_stop_k = stop_k
 
         want_heat, want_flow, best_start_k, best_later_flow = best_tuple
+        p2, p4, p6, p_arr = best_preds
         preheating = bool(
             want_heat
             and rise_idx is not None
@@ -1163,38 +1223,107 @@ class ThermalPolicy:
         next_action: str | None = None
         next_flow: int | None = None
         next_reason: str | None = None
-        if want_heat and not cur_heating:
-            next_action_at = self.now
-            next_action = "start_heat"
-            next_flow = want_flow
-            next_reason = (
-                f"为 {next_rise_info[0].strftime('%H:%M')} 达到 {next_rise_info[2]:g}°C 提前预热"
-                if preheating and next_rise_info is not None
-                else f"当前{mode_cn[cur_mode]}时段需恢复供暖"
+
+        if (
+            not want_heat
+            and not cur_heating
+            and rise_idx is None
+            and drop_idx is not None
+            and rebound_idx is not None
+            and drop_idx < len(self.t_out_seq)
+        ):
+            xf_drop = self.state
+            for k in range(drop_idx):
+                d_k = self.d_est * math.exp(-k * DT / TAU_D_HOURS)
+                xf_drop = step(self.params, xf_drop, 0.0, 0.0, self.t_out_seq[k], self.sol_seq[k], d_k)
+            sub_state = (
+                min(max(xf_drop[0], STATE_MIN), STATE_MAX),
+                min(max(xf_drop[1], STATE_MIN), STATE_MAX),
             )
-        elif not want_heat and cur_heating:
-            next_action_at = self.now
-            next_action = "stop_heat"
-            next_reason = f"当前{mode_cn[cur_mode]}时段预计无需继续供暖"
-        elif want_heat and cur_heating and want_flow != cur_flow:
-            next_action_at = self.now
-            next_action = "set_flow"
-            next_flow = want_flow
-            next_reason = f"建议出水温度由 {cur_flow}°C 调整为 {want_flow}°C"
-        elif not want_heat and best_start_k < eval_steps:
-            next_action_at = self.now + GRID_STEP * best_start_k
-            next_action = "start_heat"
-            next_flow = best_later_flow
-            if next_rise_info is not None and rise_idx is not None and best_start_k < rise_idx:
-                next_reason = f"为 {next_rise_info[0].strftime('%H:%M')} 达到 {next_rise_info[2]:g}°C 提前预热"
-            elif next_rise_info is not None:
-                next_reason = f"{next_rise_info[0].strftime('%H:%M')} 恢复供暖（目标 {next_rise_info[2]:g}°C）"
-            else:
-                next_reason = "预计恢复供暖"
-        elif want_heat and best_stop_k is not None:
-            next_action_at = self.now + GRID_STEP * best_stop_k
-            next_action = "stop_heat"
-            next_reason = f"进入{mode_cn[mode_seq[best_stop_k]]}时段，预计停止供暖"
+            sub_pol = ThermalPolicy(
+                params=self.params,
+                state=sub_state,
+                d_est=self.d_est * math.exp(-drop_idx * DT / TAU_D_HOURS),
+                duty=self.duty,
+                t_out_seq=self.t_out_seq[drop_idx:],
+                sol_seq=self.sol_seq[drop_idx:],
+                now=self.now + GRID_STEP * drop_idx,
+            )
+            rebound_at = self.now + GRID_STEP * rebound_idx
+            sub_res = sub_pol.plan(
+                mode_seq[drop_idx:], target_seq[drop_idx:], flow_min, flow_max,
+                cur_heating=False, cur_flow=cur_flow, room_mean=sub_state[1],
+                min_off_min=min_off_min, min_on_min=min_on_min, can_write_now=True,
+                next_rise_info=(rebound_at, mode_seq[rebound_idx], target_seq[rebound_idx]),
+            )
+            if sub_res.next_action == "start_heat" and sub_res.next_action_at is not None:
+                next_action = "start_heat"
+                next_action_at = sub_res.next_action_at
+                next_flow = sub_res.next_flow
+                next_reason = sub_res.next_reason
+                sub_start_k = max(drop_idx, round((sub_res.next_action_at - self.now) / GRID_STEP))
+                xf_c = self.state
+                for k in range(min(72, horizon)):
+                    on_c = k >= sub_start_k
+                    if (
+                        on_c
+                        and k >= rebound_idx
+                        and (k - sub_start_k) >= min_on_steps
+                        and target_seq[k] < target_seq[rebound_idx] - 0.3
+                        and xf_c[1] > target_seq[k] + 0.2
+                    ):
+                        on_c = False
+                    d_k = self.d_est * math.exp(-k * DT / TAU_D_HOURS)
+                    xf_c = step(
+                        self.params, xf_c,
+                        self.duty if on_c else 0.0,
+                        float(next_flow if next_flow is not None else flow_min) if on_c else 0.0,
+                        self.t_out_seq[k], self.sol_seq[k], d_k,
+                    )
+                    done = k + 1
+                    if done == 24:
+                        p2 = xf_c[1]
+                    elif done == 48:
+                        p4 = xf_c[1]
+                    elif done == 72:
+                        p6 = xf_c[1]
+
+        if next_action is None:
+            if want_heat and not cur_heating:
+                next_action_at = self.now
+                next_action = "start_heat"
+                next_flow = want_flow
+                next_reason = (
+                    f"为 {next_rise_info[0].strftime('%H:%M')} 达到 {next_rise_info[2]:g}°C 提前预热"
+                    if preheating and next_rise_info is not None
+                    else f"当前{mode_cn[cur_mode]}时段需恢复供暖"
+                )
+            elif not want_heat and cur_heating:
+                next_action_at = self.now
+                next_action = "stop_heat"
+                next_reason = f"当前{mode_cn[cur_mode]}时段预计无需继续供暖"
+            elif want_heat and cur_heating and want_flow != cur_flow:
+                next_action_at = self.now
+                next_action = "set_flow"
+                next_flow = want_flow
+                next_reason = f"建议出水温度由 {cur_flow}°C 调整为 {want_flow}°C"
+            elif not want_heat and best_start_k < eval_steps:
+                next_action_at = self.now + GRID_STEP * best_start_k
+                next_action = "start_heat"
+                next_flow = best_later_flow
+                if next_rise_info is not None and rise_idx is not None and best_start_k < rise_idx:
+                    next_reason = f"为 {next_rise_info[0].strftime('%H:%M')} 达到 {next_rise_info[2]:g}°C 提前预热"
+                elif next_rise_info is not None:
+                    next_reason = f"{next_rise_info[0].strftime('%H:%M')} 恢复供暖（目标 {next_rise_info[2]:g}°C）"
+                else:
+                    next_reason = "预计恢复供暖"
+            elif want_heat and best_stop_k is not None:
+                next_action_at = self.now + GRID_STEP * best_stop_k
+                next_action = "stop_heat"
+                if drop_idx is not None and best_stop_k < drop_idx:
+                    next_reason = f"靠地暖余热提前停供，滑行至{mode_cn[mode_seq[drop_idx]]}时段"
+                else:
+                    next_reason = f"进入{mode_cn[mode_seq[best_stop_k]]}时段，预计停止供暖"
 
         arr_at = next_rise_info[0] if next_rise_info else None
         arr_mode = next_rise_info[1] if next_rise_info else None
@@ -1205,10 +1334,10 @@ class ThermalPolicy:
             preheating=preheating,
             preheat_for=arr_mode if preheating else None,
             preheat_at=arr_at if preheating else None,
-            pred_2h=best_preds[0],
-            pred_4h=best_preds[1],
-            pred_6h=best_preds[2],
-            pred_at_arrival=best_preds[3],
+            pred_2h=p2,
+            pred_4h=p4,
+            pred_6h=p6,
+            pred_at_arrival=p_arr,
             arrival_at=arr_at,
             arrival_target=arr_goal,
             next_action_at=next_action_at,

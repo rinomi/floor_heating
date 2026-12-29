@@ -59,6 +59,8 @@ class LimitMonitor:
         heat_on: bool | None,
         params: dict[str, float],
         arrival_at: datetime | None = None,
+        *,
+        heat_demand: bool = True,
     ) -> list[AlertChange]:
         if self._target != target:
             self._target, self._target_since = target, now
@@ -85,12 +87,20 @@ class LimitMonitor:
             self._full_target_reached = True
 
         lo, hi = params["flow_min"], params["flow_max"]
-        at_min = confirmed_setpoint is not None and heat_on is True and confirmed_setpoint <= lo
+        at_min = (
+            confirmed_setpoint is not None
+            and heat_on is True
+            and confirmed_setpoint <= lo
+            and heat_demand
+        )
         at_max = confirmed_setpoint is not None and heat_on is True and confirmed_setpoint >= hi
 
         self._at_min_since = (self._at_min_since or now) if at_min else None
         if self._at_min_since and now - self._at_min_since >= timedelta(minutes=LIMIT_LOW_MINUTES):
             self._last_min_run_ok_at = now
+        if heat_on is False:
+            self._at_min_since = None
+            self._last_min_run_ok_at = None
         over = room > target + LIMIT_OVERSHOOT_C
         self._over_since = (self._over_since or now) if over else None
         self._at_max_since = (self._at_max_since or now) if at_max else None

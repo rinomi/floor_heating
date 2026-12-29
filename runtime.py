@@ -87,6 +87,7 @@ from .core.control import (
     ControlState,
     CycleInputs,
     CycleResult,
+    DemandStopReason,
     detect_window,
     fallback_advice,
     run_cycle,
@@ -1206,6 +1207,10 @@ class FloorHeatingRuntime:
                     now, cycle.target.target, room_eval.room_temp,
                     confirmed_setpoint, heating,
                     params, cycle.state.arrival_at,
+                    heat_demand=bool(
+                        advice.heat_demand
+                        or cycle.state.demand_stop_reason is DemandStopReason.COMFORT_OVERHEAT
+                    ),
                 )
                 for ch in changes:
                     if ch.active:

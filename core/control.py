@@ -235,6 +235,7 @@ def run_cycle(
         cur_flow=cur_flow,
         room_mean=inputs.room,
         min_off_min=int(params["min_off_min"]),
+        min_on_min=int(params["min_on_min"]),
         can_write_now=inputs.can_write_now,
         next_rise_info=rise,
     )
