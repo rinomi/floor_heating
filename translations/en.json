@@ -246,7 +246,14 @@
         "name": "Scheduled target"
       },
       "mode": {
-        "name": "Mode"
+        "name": "Mode",
+        "state": {
+          "comfort": "Comfort",
+          "sleep": "Sleep",
+          "away": "Away",
+          "preheat->comfort": "Preheating (Comfort)",
+          "preheat->sleep": "Preheating (Sleep)"
+        }
       },
       "advised_flow": {
         "name": "Advised flow temperature"
@@ -280,9 +287,6 @@
       }
     },
     "binary_sensor": {
-      "heat_demand": {
-        "name": "Heat demand"
-      },
       "window_frozen": {
         "name": "Window freeze"
       },
@@ -298,10 +302,10 @@
         "name": "Generate report"
       },
       "run_analysis": {
-        "name": "Run daily analysis"
+        "name": "Run daily analysis & calibration now"
       },
       "resume_writes": {
-        "name": "Clear write-failure pause"
+        "name": "Reset write fault (resume auto)"
       }
     },
     "datetime": {

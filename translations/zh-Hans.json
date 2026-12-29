@@ -246,7 +246,14 @@
         "name": "计划目标室温"
       },
       "mode": {
-        "name": "当前时段"
+        "name": "当前时段",
+        "state": {
+          "comfort": "舒适时段",
+          "sleep": "睡眠时段",
+          "away": "离家时段",
+          "preheat->comfort": "预热中（目标：舒适）",
+          "preheat->sleep": "预热中（目标：睡眠）"
+        }
       },
       "advised_flow": {
         "name": "建议出水温度"
@@ -280,9 +287,6 @@
       }
     },
     "binary_sensor": {
-      "heat_demand": {
-        "name": "供暖需求"
-      },
       "window_frozen": {
         "name": "开窗冻结"
       },
@@ -298,10 +302,10 @@
         "name": "生成报告"
       },
       "run_analysis": {
-        "name": "运行每日分析"
+        "name": "立即运行每日分析与校准"
       },
       "resume_writes": {
-        "name": "解除写入故障暂停"
+        "name": "故障复位（恢复自动写入）"
       }
     },
     "datetime": {

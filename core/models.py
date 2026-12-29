@@ -30,11 +30,11 @@ class ExecStatus(StrEnum):
 
 
 EXEC_STATUS_LABELS = {
-    ExecStatus.NOT_EXECUTED: "未执行 / 被限制",
-    ExecStatus.CALL_FAILED: "调用失败",
-    ExecStatus.AWAITING_FEEDBACK: "等待反馈",
-    ExecStatus.CONFIRMED: "反馈确认",
-    ExecStatus.FEEDBACK_TIMEOUT: "反馈超时",
+    ExecStatus.NOT_EXECUTED: "无需调整",
+    ExecStatus.CALL_FAILED: "下发失败",
+    ExecStatus.AWAITING_FEEDBACK: "等待设备确认",
+    ExecStatus.CONFIRMED: "已执行并确认",
+    ExecStatus.FEEDBACK_TIMEOUT: "设备确认超时",
 }
 
 

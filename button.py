@@ -24,7 +24,9 @@ class FHButton(FloorHeatingEntity, ButtonEntity):
     def __init__(self, runtime: FloorHeatingRuntime, key: str) -> None:
         super().__init__(runtime, key)
         self._key = key
-        self._attr_entity_category = EntityCategory.CONFIG
+        self._attr_entity_category = (
+            EntityCategory.CONFIG if key == "generate_report" else EntityCategory.DIAGNOSTIC
+        )
 
     async def async_press(self) -> None:
         from .jobs import async_daily_analysis, async_generate_report

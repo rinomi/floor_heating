@@ -1686,7 +1686,18 @@ class FloorHeatingRuntime:
 
     def exec_label(self) -> str | None:
         r = self.last_execution
-        return EXEC_STATUS_LABELS[r.status] if r else None
+        if r is None:
+            return None
+        if r.status is not ExecStatus.NOT_EXECUTED:
+            return EXEC_STATUS_LABELS[r.status]
+        reason = (r.error or "").strip()
+        if not reason or any(k in reason for k in ("未达死区", "与建议一致", "无需动作")):
+            return "无需调整"
+        if any(k in reason for k in ("暂停自动控制", "采暖季总控", "观察模式")):
+            return "未介入（已暂停）"
+        if any(k in reason for k in ("P-15", "P-16", "最短开启", "最短停止", "燃烧保护", "推迟停供", "等待反馈")):
+            return f"冷却暂缓：{reason}"[:250]
+        return f"异常拦截：{reason}"[:250]
 
     async def async_set_report_range(self, start: datetime | None, end: datetime | None) -> None:
         self.report_range = (start, end)

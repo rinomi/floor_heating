@@ -16,7 +16,7 @@ from homeassistant.const import EntityCategory, UnitOfTemperature
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
-from .const import STATUSES
+from .const import MODE_OPTIONS, STATUSES
 from .core.room import STATUS_LABELS
 from .entity import FloorHeatingEntity
 from .runtime import FloorHeatingRuntime, mode_label_cn
@@ -138,7 +138,7 @@ SENSORS: tuple[FHSensorDescription, ...] = (
         value_fn=lambda rt: _round(_cycle(rt).target.scheduled_target) if _cycle(rt) else None,
     ),
     FHSensorDescription(
-        key="mode",
+        key="mode", device_class=SensorDeviceClass.ENUM, options=list(MODE_OPTIONS),
         value_fn=lambda rt: _cycle(rt).target.mode_label if _cycle(rt) else None,
         attrs_fn=lambda rt: {"label": mode_label_cn(_cycle(rt).target.mode_label)} if _cycle(rt) else {},
     ),

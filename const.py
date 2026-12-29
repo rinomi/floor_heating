@@ -84,6 +84,14 @@ CONF_PARAMS_MIGRATION: Final = "params_migration_v3"
 CONF_OUTDOOR_STOP: Final = "outdoor_stop_enabled"
 STOP_MODE_DEFAULTS: Final = {CONF_OUTDOOR_STOP: True}
 
+MODE_OPTIONS: Final = (
+    "comfort",
+    "sleep",
+    "away",
+    "preheat->comfort",
+    "preheat->sleep",
+)
+
 # 升级清理时需移除的旧实体 key（(platform, unique_id_suffix)）
 DEPRECATED_ENTITIES: Final = (
     ("switch", "model_control"),
@@ -92,6 +100,7 @@ DEPRECATED_ENTITIES: Final = (
     ("sensor", "outdoor_effective"),
     ("sensor", "thermal_shadow"),
     ("binary_sensor", "sunlight"),
+    ("binary_sensor", "heat_demand"),
     ("button", "run_calibration"),
     ("datetime", "calibration_start"),
     ("datetime", "calibration_end"),
