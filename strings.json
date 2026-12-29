@@ -267,17 +267,11 @@
       "last_execution": {
         "name": "Last execution"
       },
-      "param_version": {
-        "name": "Parameter version"
-      },
       "writes_24h": {
         "name": "Writes in 24 h"
       },
       "report": {
         "name": "Report"
-      },
-      "report_error": {
-        "name": "Report failure reason"
       },
       "last_analysis": {
         "name": "Last analysis"
@@ -289,12 +283,6 @@
     "binary_sensor": {
       "window_frozen": {
         "name": "Window freeze"
-      },
-      "inputs_problem": {
-        "name": "Input problem"
-      },
-      "writes_paused": {
-        "name": "Writes paused"
       }
     },
     "button": {

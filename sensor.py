@@ -163,14 +163,6 @@ SENSORS: tuple[FHSensorDescription, ...] = (
         attrs_fn=lambda rt: rt.last_execution.as_dict() if rt.last_execution else {},
     ),
     FHSensorDescription(
-        key="param_version", entity_category=EntityCategory.DIAGNOSTIC,
-        value_fn=lambda rt: rt.param_version,
-        attrs_fn=lambda rt: {"params": rt.params, "history": [
-            {k: v.get(k) for k in ("version", "at", "source", "changes", "reason")}
-            for v in rt.store.param_versions[-10:]
-        ]},
-    ),
-    FHSensorDescription(
         key="writes_24h", state_class=SensorStateClass.MEASUREMENT, entity_category=EntityCategory.DIAGNOSTIC,
         value_fn=lambda rt: len(rt.gate.write_log),
         attrs_fn=lambda rt: {"limit": int(rt.params["rinnai_max_writes_per_day"]),
@@ -180,10 +172,6 @@ SENSORS: tuple[FHSensorDescription, ...] = (
         key="report", entity_category=EntityCategory.DIAGNOSTIC,
         value_fn=lambda rt: rt.report.get("status"),
         attrs_fn=lambda rt: rt.report,
-    ),
-    FHSensorDescription(
-        key="report_error", entity_category=EntityCategory.DIAGNOSTIC,
-        value_fn=lambda rt: (rt.report.get("error") or "—")[:250],
     ),
     FHSensorDescription(
         key="thermal_model", **TEMP,

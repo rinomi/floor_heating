@@ -1,4 +1,4 @@
-"""二值传感器：开窗冻结、输入异常、写入暂停（均归入诊断区）。"""
+"""二值传感器：开窗冻结（归入诊断区）。"""
 
 from __future__ import annotations
 
@@ -32,12 +32,6 @@ def _frozen(rt: FloorHeatingRuntime) -> bool:
 BINARY_SENSORS: tuple[FHBinaryDescription, ...] = (
     FHBinaryDescription(key="window_frozen", device_class=BinarySensorDeviceClass.WINDOW,
                         entity_category=EntityCategory.DIAGNOSTIC, value_fn=_frozen),
-    FHBinaryDescription(key="inputs_problem", device_class=BinarySensorDeviceClass.PROBLEM,
-                        entity_category=EntityCategory.DIAGNOSTIC,
-                        value_fn=lambda rt: bool(rt.view.get("inputs_reason"))),
-    FHBinaryDescription(key="writes_paused", device_class=BinarySensorDeviceClass.PROBLEM,
-                        entity_category=EntityCategory.DIAGNOSTIC,
-                        value_fn=lambda rt: rt.gate.writes_paused),
 )
 
 

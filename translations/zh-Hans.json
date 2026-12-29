@@ -267,17 +267,11 @@
       "last_execution": {
         "name": "最后执行结果"
       },
-      "param_version": {
-        "name": "参数版本"
-      },
       "writes_24h": {
         "name": "24 小时写入次数"
       },
       "report": {
         "name": "报告"
-      },
-      "report_error": {
-        "name": "报告失败原因"
       },
       "last_analysis": {
         "name": "最近分析"
@@ -289,12 +283,6 @@
     "binary_sensor": {
       "window_frozen": {
         "name": "开窗冻结"
-      },
-      "inputs_problem": {
-        "name": "输入异常"
-      },
-      "writes_paused": {
-        "name": "写入已暂停"
       }
     },
     "button": {
