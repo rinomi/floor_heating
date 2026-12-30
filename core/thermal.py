@@ -65,6 +65,8 @@ MIN_UPDATE_POINTS = timedelta(days=14) // GRID_STEP
 MIN_HEAT_FRACTION = 0.05
 HISTORY_KEEP_DAYS = 60
 PLAN_HORIZON_STEPS = 144  # 12 小时 (144 × 5min)
+EARLY_STOP_MAX_STEPS = 9  # 睡前/离家前提前停供滑行上限：45 分钟 (9 × 5min)
+EARLY_STOP_STEP_STRIDE = 3  # 提前停供候选步长：15 分钟 (3 × 5min)
 
 # 当逐小时预报缺少 cloud_coverage 时的天气状况映射（%）
 CONDITION_CLOUD_MAP: dict[str, float] = {
@@ -1076,16 +1078,24 @@ class ThermalPolicy:
         ]
         if rise_idx is None and drop_idx is not None and drop_idx <= eval_steps:
             earliest_stop = 6 if cur_heating else max(6, min_on_steps)
-            for stop_cand_k in range(max(earliest_stop, drop_idx - 36), drop_idx, 6):
+            for stop_cand_k in range(
+                max(earliest_stop, drop_idx - EARLY_STOP_MAX_STEPS),
+                drop_idx,
+                EARLY_STOP_STEP_STRIDE,
+            ):
                 for fl in range(flow_min, flow_max + 1):
                     candidates.append((True, fl, stop_cand_k, fl))
 
         allow_coast = False
         if cur_mode in (Mode.AWAY, Mode.SLEEP) and room_mean > cur_target + 0.1:
             allow_coast = True
+        elif cur_mode is Mode.MORNING and room_mean > cur_target + 0.05:
+            allow_coast = True
         elif rise_idx is None and drop_idx is not None:
-            if (drop_idx <= 36 and room_mean >= cur_target - 0.15) or (
-                drop_idx <= min_on_steps and room_mean >= cur_target - 0.5
+            if (
+                (drop_idx <= EARLY_STOP_MAX_STEPS and room_mean >= cur_target - 0.15)
+                or (drop_idx <= min_on_steps and room_mean >= cur_target - 0.5)
+                or (not cur_heating and room_mean > cur_target + 0.05)
             ):
                 allow_coast = True
 
@@ -1097,6 +1107,14 @@ class ThermalPolicy:
                         candidates.append((False, flow_min, wait_k, fl))
                 candidates.append((False, flow_min, eval_steps, flow_max))
             else:
+                candidates.append((False, flow_min, eval_steps, flow_min))
+
+        # 预热提前达标时开放提前停供滑行候选，配合更低的过温容忍度及时降档/刹车
+        if rise_idx is not None and cur_heating and room_mean >= target_seq[rise_idx] - 0.1:
+            for stop_cand_k in range(6, min(rise_idx, eval_steps), 6):
+                for fl in range(flow_min, flow_max + 1):
+                    candidates.append((True, fl, stop_cand_k, fl))
+            if not allow_coast:
                 candidates.append((False, flow_min, eval_steps, flow_min))
 
         comfort_cap = max(max(target_seq[:eval_steps]), cur_target) + 0.25
@@ -1170,17 +1188,24 @@ class ThermalPolicy:
                 if rise_idx is not None and done == rise_idx:
                     p_arr = tr_k
 
+                rise_mode = mode_seq[rise_idx] if rise_idx is not None else None
                 if (
                     rise_idx is not None
                     and rise_idx <= k < rise_idx + 12
                     and tg_k >= target_seq[rise_idx] - 1e-6
                 ):
-                    w_cold, w_hot, hot_cap = 14.0, 2.0, tg_k + 0.25
+                    if rise_mode is Mode.MORNING:
+                        w_cold, w_hot, hot_cap = 4.0, 4.0, tg_k + 0.20
+                    else:
+                        w_cold, w_hot, hot_cap = 14.0, 4.0, tg_k + 0.20
                 elif rise_idx is not None and k < rise_idx:
                     w_cold = 2.0 if mk is Mode.SLEEP else 0.5
-                    w_hot, hot_cap = 1.5, target_seq[rise_idx] + 0.15
+                    w_hot = 6.0 if rise_mode is Mode.COMFORT else 4.0
+                    hot_cap = target_seq[rise_idx] + 0.15
                 elif mk is Mode.COMFORT:
-                    w_cold, w_hot, hot_cap = 5.0, 3.0, tg_k + 0.25
+                    w_cold, w_hot, hot_cap = 5.0, 3.5, tg_k + 0.25
+                elif mk is Mode.MORNING:
+                    w_cold, w_hot, hot_cap = 3.0, 4.0, tg_k + 0.20
                 elif mk is Mode.SLEEP:
                     w_cold = 2.5
                     if rise_idx is not None and k > rise_idx and not on_k:
@@ -1218,7 +1243,7 @@ class ThermalPolicy:
                 or (rise_idx <= 48 and room_mean < target_seq[rise_idx] - 0.3)
             )
         )
-        mode_cn = {Mode.COMFORT: "舒适", Mode.SLEEP: "睡眠", Mode.AWAY: "离家"}
+        mode_cn = {Mode.COMFORT: "舒适", Mode.MORNING: "晨间", Mode.SLEEP: "睡眠", Mode.AWAY: "离家"}
         next_action_at: datetime | None = None
         next_action: str | None = None
         next_flow: int | None = None

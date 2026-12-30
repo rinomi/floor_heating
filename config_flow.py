@@ -64,7 +64,7 @@ ENTITY_FIELDS: tuple[tuple[str, list[str], bool], ...] = (
 TEMPERATURE_KEYS = (CONF_SETPOINT_NORMAL, CONF_OUTDOOR, CONF_RETURN_PIPE)
 
 # 由集成页面的 number 实体修改（number.py），不出现在选项中
-ENTITY_PARAM_KEYS: tuple[str, ...] = ("comfort_temp", "sleep_temp", "away_temp")
+ENTITY_PARAM_KEYS: tuple[str, ...] = ("comfort_temp", "morning_temp", "sleep_temp", "away_temp")
 
 PARAM_GROUPS: dict[str, tuple[str, ...]] = {
     "limits": ("flow_min", "flow_max"),

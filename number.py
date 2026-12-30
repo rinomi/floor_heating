@@ -11,11 +11,16 @@ from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
 from .const import CONF_PARAMS
-from .core.params import PARAM_SPECS, coerce_params, validate_params
+from .core.params import (
+    MORNING_MAX_ABOVE_SLEEP_C,
+    PARAM_SPECS,
+    coerce_params,
+    validate_params,
+)
 from .entity import FloorHeatingEntity
 from .runtime import FloorHeatingRuntime
 
-KEYS = ("comfort_temp", "sleep_temp", "away_temp")
+KEYS = ("comfort_temp", "morning_temp", "sleep_temp", "away_temp")
 
 
 async def async_setup_entry(
@@ -36,6 +41,23 @@ class FHTargetNumber(FloorHeatingEntity, NumberEntity):
         self._attr_native_max_value = spec.maximum
         self._attr_native_step = spec.step
         self._attr_native_unit_of_measurement = spec.unit
+
+    @property
+    def native_min_value(self) -> float:
+        if self._key == "morning_temp":
+            return self.runtime.params["sleep_temp"]
+        return super().native_min_value
+
+    @property
+    def native_max_value(self) -> float:
+        if self._key == "morning_temp":
+            params = self.runtime.params
+            spec = PARAM_SPECS[self._key]
+            return round(
+                min(params["comfort_temp"], params["sleep_temp"] + MORNING_MAX_ABOVE_SLEEP_C, spec.maximum),
+                1,
+            )
+        return super().native_max_value
 
     @property
     def native_value(self) -> float:

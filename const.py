@@ -86,9 +86,11 @@ STOP_MODE_DEFAULTS: Final = {CONF_OUTDOOR_STOP: True}
 
 MODE_OPTIONS: Final = (
     "comfort",
+    "morning",
     "sleep",
     "away",
     "preheat->comfort",
+    "preheat->morning",
     "preheat->sleep",
 )
 

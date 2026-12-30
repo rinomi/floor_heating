@@ -144,7 +144,7 @@ FORECAST_CACHE = timedelta(minutes=30)
 WORKDAY_CACHE = timedelta(hours=6)
 BURN_LOG_KEEP = timedelta(hours=3)
 PLAN_PREDICTION_INTERVAL = timedelta(minutes=30)
-MODE_LABELS = {"comfort": "舒适", "sleep": "睡眠", "away": "离家"}
+MODE_LABELS = {"comfort": "舒适", "morning": "晨间", "sleep": "睡眠", "away": "离家"}
 
 
 def mode_label_cn(label: str | None) -> str:

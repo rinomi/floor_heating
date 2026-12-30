@@ -311,6 +311,10 @@ def run_cycle(
                 flow = flow_min
         elif not demand:
             stop_reason = DemandStopReason.MODEL_COAST
+    elif effective_mode is Mode.MORNING:
+        # 晨间短窗口温和控温：由 Mini-MPC 按晨间目标决定开停与滑行，欠温仍受硬防呆护栏保护
+        if not demand:
+            stop_reason = DemandStopReason.MODEL_COAST
     else:
         # 离家 / 睡眠模式（未处于预热）
         if previous_demand is False and previous_reason is DemandStopReason.LOW_MODE and inputs.room > target.target:

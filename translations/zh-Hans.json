@@ -249,9 +249,11 @@
         "name": "当前时段",
         "state": {
           "comfort": "舒适时段",
+          "morning": "晨间时段",
           "sleep": "睡眠时段",
           "away": "离家时段",
           "preheat->comfort": "预热中（目标：舒适）",
+          "preheat->morning": "预热中（目标：晨间）",
           "preheat->sleep": "预热中（目标：睡眠）"
         }
       },
@@ -324,6 +326,9 @@
     "number": {
       "comfort_temp": {
         "name": "舒适目标室温"
+      },
+      "morning_temp": {
+        "name": "晨间目标室温"
       },
       "sleep_temp": {
         "name": "睡眠目标室温"

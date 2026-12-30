@@ -10,6 +10,8 @@ from .models import Mode
 from .params import PREHEAT_LOOKAHEAD_H
 from .series import GRID_STEP
 
+MORNING_MAX_MINUTES = 120
+
 
 @dataclass(frozen=True)
 class ScheduleConfig:
@@ -35,6 +37,16 @@ def in_window(t: time, start: time, end: time) -> bool:
     return t >= start or t < end
 
 
+def _is_short_morning_window(cfg: ScheduleConfig) -> bool:
+    """睡眠结束至工作日离家开始之间是否构成短晨间窗口（≤ 2 小时）。"""
+    if cfg.sleep_end >= cfg.away_start:
+        return False
+    gap = (cfg.away_start.hour * 60 + cfg.away_start.minute) - (
+        cfg.sleep_end.hour * 60 + cfg.sleep_end.minute
+    )
+    return gap <= MORNING_MAX_MINUTES
+
+
 def base_mode(
     at: datetime,
     cfg: ScheduleConfig,
@@ -45,20 +57,25 @@ def base_mode(
     """按本地时间判断模式。工作日未知时不进入离家（偏向舒适）。
 
     「今天离家」使当天睡眠时段以外都按离家目标；睡眠时段仍优先。
+    工作日且未开「今天在家」时，若睡眠结束至离家开始 ≤ 2 小时，该短窗口判为晨间时段。
     """
     t = at.timetz().replace(tzinfo=None)
     if in_window(t, cfg.sleep_start, cfg.sleep_end):
         return Mode.SLEEP
     if away_today:
         return Mode.AWAY
-    if is_workday and not home_today and in_window(t, cfg.away_start, cfg.away_end):
-        return Mode.AWAY
+    if is_workday and not home_today:
+        if in_window(t, cfg.away_start, cfg.away_end):
+            return Mode.AWAY
+        if _is_short_morning_window(cfg) and in_window(t, cfg.sleep_end, cfg.away_start):
+            return Mode.MORNING
     return Mode.COMFORT
 
 
 def mode_target(mode: Mode, params: dict[str, float]) -> float:
     return {
         Mode.COMFORT: params["comfort_temp"],
+        Mode.MORNING: params["morning_temp"],
         Mode.SLEEP: params["sleep_temp"],
         Mode.AWAY: params["away_temp"],
     }[mode]
@@ -100,7 +117,7 @@ def next_rise(
             at = datetime.combine(day, boundary, tzinfo=now.tzinfo)
             if now < at <= horizon:
                 future = _mode_at(at, today, cfg, workday_fn, home_today, away_today)
-                if away_today and day == today and future is Mode.COMFORT:
+                if away_today and day == today and future in (Mode.COMFORT, Mode.MORNING):
                     continue
                 if mode_target(future, params) > current:
                     found.append((at, future, mode_target(future, params)))

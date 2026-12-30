@@ -38,6 +38,8 @@ DEGREE_DAY_BASE = 18.0
 WEATHER_MIN_C = -30.0
 WEATHER_MAX_C = 45.0
 PREHEAT_LOOKAHEAD_H = 12
+MORNING_MAX_ABOVE_SLEEP_C = 1.0
+MORNING_DEFAULT_ABOVE_SLEEP_C = 0.5
 
 
 @dataclass(frozen=True)
@@ -55,6 +57,7 @@ class ParamSpec:
 
 _SPECS: tuple[ParamSpec, ...] = (
     ParamSpec("comfort_temp", "P-01", "舒适目标室温", 20.5, "°C", 15.0, 30.0, 0.1),
+    ParamSpec("morning_temp", "P-17", "晨间目标室温", 18.5, "°C", 15.0, 22.0, 0.1),
     ParamSpec("sleep_temp", "P-02", "睡眠目标室温", 18.0, "°C", 15.0, 21.0, 0.1),
     ParamSpec("away_temp", "P-03", "离家目标室温", 17.0, "°C", 15.0, 21.0, 0.1),
     # P-04~P-07（气候补偿曲线与积分）、P-10（常数回温速度）、P-14（曲线目标变化提示）已移除，编号不复用。
@@ -107,6 +110,13 @@ def coerce_params(values: dict[str, Any] | None) -> dict[str, float]:
         if not math.isfinite(number):
             raise ValueError(f"{spec.code} {spec.label} 必须为有限数值")
         result[key] = int(number) if spec.integer and number.is_integer() else number
+    if not values or "morning_temp" not in values:
+        spec = PARAM_SPECS["morning_temp"]
+        inferred = round(
+            min(result["comfort_temp"], result["sleep_temp"] + MORNING_DEFAULT_ABOVE_SLEEP_C, spec.maximum),
+            1,
+        )
+        result["morning_temp"] = max(result["sleep_temp"], inferred)
     return result
 
 
@@ -139,6 +149,25 @@ def validate_params(values: dict[str, float]) -> list[str]:
         errors.append("P-02 睡眠目标不应高于 P-01 舒适目标")
     if values.get("away_temp", 0) > values.get("comfort_temp", 99):
         errors.append("P-03 离家目标不应高于 P-01 舒适目标")
+    morning_t = values.get("morning_temp")
+    sleep_t = values.get("sleep_temp")
+    comfort_t = values.get("comfort_temp")
+    if (
+        morning_t is not None
+        and sleep_t is not None
+        and comfort_t is not None
+        and all(math.isfinite(v) for v in (morning_t, sleep_t, comfort_t))
+    ):
+        if morning_t < sleep_t - 1e-9:
+            errors.append("P-17 晨间目标室温不应低于 P-02 睡眠目标")
+        if morning_t > comfort_t + 1e-9:
+            errors.append("P-17 晨间目标室温不应高于 P-01 舒适目标")
+        if morning_t > sleep_t + MORNING_MAX_ABOVE_SLEEP_C + 1e-9:
+            cap = min(comfort_t, sleep_t + MORNING_MAX_ABOVE_SLEEP_C)
+            errors.append(
+                f"P-17 晨间目标室温不应高于 P-02 睡眠目标 +{MORNING_MAX_ABOVE_SLEEP_C:g}°C"
+                f"（当前上限 {cap:.1f}°C）"
+            )
     return errors
 
 

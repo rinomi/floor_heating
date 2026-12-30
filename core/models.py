@@ -10,6 +10,7 @@ from typing import Any
 
 class Mode(StrEnum):
     COMFORT = "comfort"
+    MORNING = "morning"
     SLEEP = "sleep"
     AWAY = "away"
 
