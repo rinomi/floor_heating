@@ -67,6 +67,10 @@ HISTORY_KEEP_DAYS = 60
 PLAN_HORIZON_STEPS = 144  # 12 小时 (144 × 5min)
 EARLY_STOP_MAX_STEPS = 9  # 睡前/离家前提前停供滑行上限：45 分钟 (9 × 5min)
 EARLY_STOP_STEP_STRIDE = 3  # 提前停供候选步长：15 分钟 (3 × 5min)
+WAIT_SLOT_MINUTES = 15  # 延迟启动候选对齐至固定时钟整刻钟 (:00/:15/:30/:45)
+SWITCH_BASE_COST = 0.08  # 单次启停切换基础代价（视野内任意时刻均公平计入）
+IMMEDIATE_SWITCH_HYSTERESIS = 0.005  # 立刻切换的极小防抖滞回
+WRITE_LOCK_SWITCH_COST = 0.50  # 写限频锁定期内立刻切换的高惩罚
 
 # 当逐小时预报缺少 cloud_coverage 时的天气状况映射（%）
 CONDITION_CLOUD_MAP: dict[str, float] = {
@@ -1005,6 +1009,32 @@ class PlanResult:
         }
 
 
+def _clock_slot_candidates(
+    now: datetime,
+    min_k: int,
+    max_k_exclusive: int,
+    slot_min: int = WAIT_SLOT_MINUTES,
+) -> list[tuple[int, datetime]]:
+    """生成对齐到固定时钟刻度（如 :00/:15/:30/:45）的候选步数与时间戳。"""
+    if min_k >= max_k_exclusive:
+        return []
+    base = now.replace(minute=0, second=0, microsecond=0)
+    earliest_dt = now + GRID_STEP * min_k
+    idx = max(0, math.floor((earliest_dt - base).total_seconds() / 60.0 / slot_min))
+    slots: list[tuple[int, datetime]] = []
+    seen: set[int] = set()
+    while True:
+        slot_dt = base + timedelta(minutes=slot_min * idx)
+        k = round((slot_dt - now) / GRID_STEP)
+        if k >= max_k_exclusive:
+            break
+        if k >= min_k and k not in seen:
+            seen.add(k)
+            slots.append((k, slot_dt))
+        idx += 1
+    return slots
+
+
 @dataclass(frozen=True)
 class ThermalPolicy:
     params: tuple[float, ...]
@@ -1077,12 +1107,14 @@ class ThermalPolicy:
             (True, fl, eval_steps, fl) for fl in range(flow_min, flow_max + 1)
         ]
         if rise_idx is None and drop_idx is not None and drop_idx <= eval_steps:
-            earliest_stop = 6 if cur_heating else max(6, min_on_steps)
+            earliest_stop = 2 if cur_heating else max(2, min_on_steps)
             for stop_cand_k in range(
-                max(earliest_stop, drop_idx - EARLY_STOP_MAX_STEPS),
+                drop_idx - EARLY_STOP_MAX_STEPS,
                 drop_idx,
                 EARLY_STOP_STEP_STRIDE,
             ):
+                if stop_cand_k < earliest_stop:
+                    continue
                 for fl in range(flow_min, flow_max + 1):
                     candidates.append((True, fl, stop_cand_k, fl))
 
@@ -1099,19 +1131,29 @@ class ThermalPolicy:
             ):
                 allow_coast = True
 
+        wait_slot_dt: dict[int, datetime] = {}
         if allow_coast:
-            min_wait = max(4, math.ceil((min_off_min + 10) / 5)) if cur_heating else max(4, math.ceil(min_off_min / 5))
+            min_wait = max(4, math.ceil((min_off_min + 10) / 5)) if cur_heating else 2
             if rise_idx is not None:
-                for wait_k in range(min_wait, min(rise_idx + 1, eval_steps), 6):
+                for wait_k, slot_dt in _clock_slot_candidates(self.now, min_wait, min(rise_idx + 1, eval_steps)):
+                    wait_slot_dt[wait_k] = slot_dt
                     for fl in range(flow_min, flow_max + 1):
                         candidates.append((False, flow_min, wait_k, fl))
+                if min_wait <= rise_idx < eval_steps and rise_idx not in wait_slot_dt:
+                    wait_slot_dt[rise_idx] = (
+                        next_rise_info[0]
+                        if next_rise_info is not None
+                        else self.now + GRID_STEP * rise_idx
+                    )
+                    for fl in range(flow_min, flow_max + 1):
+                        candidates.append((False, flow_min, rise_idx, fl))
                 candidates.append((False, flow_min, eval_steps, flow_max))
             else:
                 candidates.append((False, flow_min, eval_steps, flow_min))
 
         # 预热提前达标时开放提前停供滑行候选，配合更低的过温容忍度及时降档/刹车
         if rise_idx is not None and cur_heating and room_mean >= target_seq[rise_idx] - 0.1:
-            for stop_cand_k in range(6, min(rise_idx, eval_steps), 6):
+            for stop_cand_k, _ in _clock_slot_candidates(self.now, 2, min(rise_idx, eval_steps)):
                 for fl in range(flow_min, flow_max + 1):
                     candidates.append((True, fl, stop_cand_k, fl))
             if not allow_coast:
@@ -1132,6 +1174,8 @@ class ThermalPolicy:
             p2 = p4 = p6 = xf[1]
             p_arr: float | None = None
             stop_k: int | None = None
+            prev_on = cur_heating
+            switches = 0
 
             for k in range(eval_steps):
                 tg_k = target_seq[k]
@@ -1172,6 +1216,9 @@ class ThermalPolicy:
 
                 if first_heat and not on_k and stop_k is None:
                     stop_k = k
+                if on_k != prev_on:
+                    switches += 1
+                    prev_on = on_k
 
                 h_k = self.duty if on_k else 0.0
                 s_k = float(fl_k) if on_k else 0.0
@@ -1221,8 +1268,12 @@ class ThermalPolicy:
                 energy = (0.012 + 0.004 * (fl_k - flow_min)) if on_k else 0.0
                 cost += (w_cold * cold * cold + w_hot * hot * hot + energy) * DT
 
+            cost += SWITCH_BASE_COST * switches
             if first_heat != cur_heating:
-                cost += 0.08 if can_write_now else 0.50
+                if can_write_now:
+                    cost += IMMEDIATE_SWITCH_HYSTERESIS
+                else:
+                    cost += WRITE_LOCK_SWITCH_COST - SWITCH_BASE_COST
             elif first_heat and first_flow != cur_flow:
                 cost += 0.03 * abs(first_flow - cur_flow)
 
@@ -1333,7 +1384,7 @@ class ThermalPolicy:
                 next_flow = want_flow
                 next_reason = f"建议出水温度由 {cur_flow}°C 调整为 {want_flow}°C"
             elif not want_heat and best_start_k < eval_steps:
-                next_action_at = self.now + GRID_STEP * best_start_k
+                next_action_at = wait_slot_dt.get(best_start_k, self.now + GRID_STEP * best_start_k)
                 next_action = "start_heat"
                 next_flow = best_later_flow
                 if next_rise_info is not None and rise_idx is not None and best_start_k < rise_idx:
