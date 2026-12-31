@@ -1641,11 +1641,26 @@ class FloorHeatingRuntime:
         next_flow = plan.get("next_flow")
         reason = plan.get("next_reason")
         if not next_at_raw or not next_action:
-            return f"{prefix}12 小时内维持当前状态"[:250], {
+            heat_demand = plan.get("heat_demand")
+            if heat_demand is True:
+                flow = plan.get("flow")
+                text = (
+                    f"{prefix}暂继续供暖 {flow}°C（随室温动态调整）"
+                    if flow is not None
+                    else f"{prefix}暂继续供暖（随室温动态调整）"
+                )
+                idle_reason = "按当前预测暂无需启停或调温，系统每 10 分钟随室温与预报重新评估"
+            elif heat_demand is False:
+                text = f"{prefix}暂保持停供（随室温动态调整）"
+                idle_reason = "按当前预测暂无需恢复供暖，系统每 10 分钟随室温与预报重新评估"
+            else:
+                text = f"{prefix}暂无需调整（每 10 分钟动态评估）"
+                idle_reason = "按当前预测暂无需启停或调温，系统每 10 分钟随室温与预报重新评估"
+            return text[:250], {
                 "next_action_at": None,
                 "next_action": None,
                 "next_flow": None,
-                "reason": "未来 12 小时内无需启停或调温",
+                "reason": idle_reason,
             }
         next_at = dt_util.parse_datetime(next_at_raw)
         now_local = dt_util.as_local(dt_util.now())
