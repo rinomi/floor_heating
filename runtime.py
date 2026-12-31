@@ -98,6 +98,8 @@ from .core.gate import (
     FeedbackStatus,
     GateContext,
     GateState,
+    HVAC_HEAT,
+    HVAC_OFF,
     PRESET_NAMES,
     Preset,
     WriteAction,
@@ -362,9 +364,20 @@ class FloorHeatingRuntime:
         self.tracker.add_sample(event.data["entity_id"], dt_util.now(), to_float(new.state))
 
     @callback
-    def _boiler_changed(self, _event: Event[EventStateChangedData]) -> None:
+    def _boiler_changed(self, event: Event[EventStateChangedData]) -> None:
+        now = dt_util.now()
+        if (
+            self.recovered
+            and not self._unloading
+            and event.data["entity_id"] == self.entity(CONF_CLIMATE)
+        ):
+            new = event.data["new_state"]
+            hvac, preset = self._parse_climate(new)
+            stopped = self._boiler_stopped(hvac, preset)
+            if stopped is not None and new is not None:
+                self._sync_boiler_observed(stopped, new.last_changed, now)
         if self.gate.pending and not self._unloading:
-            self._check_pending(dt_util.now())
+            self._check_pending(now)
 
     @callback
     def _burner_changed(self, event: Event[EventStateChangedData]) -> None:
@@ -813,17 +826,67 @@ class FloorHeatingRuntime:
             return True, "热模型已就绪"
         return False, "等待热模型首次拟合就绪（需至少 3 天历史数据）"
 
-    def boiler_snapshot(self) -> BoilerSnapshot:
-        st = self._state(CONF_CLIMATE)
+    @staticmethod
+    def _parse_climate(st: State | None) -> tuple[str | None, Preset | None]:
         if st is None or st.state in ("unavailable", "unknown"):
-            return BoilerSnapshot(False, None, None, None, None, None, False, None)
-        hvac = st.state if st.state in ("heat", "off") else None
+            return None, None
+        hvac = st.state if st.state in (HVAC_HEAT, HVAC_OFF) else None
         preset_raw = st.attributes.get("preset_mode")
         preset_key = RINNAI_PRESETS.get(preset_raw, preset_raw)
         try:
             preset = Preset(preset_key) if preset_key else None
         except ValueError:
             preset = None
+        return hvac, preset
+
+    @staticmethod
+    def _boiler_stopped(hvac: str | None, preset: Preset | None) -> bool | None:
+        if hvac == HVAC_OFF:
+            return True
+        if hvac == HVAC_HEAT and preset is Preset.OUTDOOR:
+            return True
+        if hvac == HVAC_HEAT and preset is not None:
+            return False
+        return None
+
+    def _sync_boiler_observed(
+        self, stopped: bool | None, fallback_changed: datetime | None, now: datetime
+    ) -> datetime | None:
+        if stopped is None:
+            return fallback_changed
+        if self.gate.observed_stopped is None:
+            self.gate.observed_stopped = stopped
+            if (
+                stopped is True
+                and self.gate.last_off_at is not None
+                and (self.gate.last_on_at is None or self.gate.last_off_at >= self.gate.last_on_at)
+            ):
+                self.gate.observed_changed_at = self.gate.last_off_at
+            elif (
+                stopped is False
+                and self.gate.last_on_at is not None
+                and (self.gate.last_off_at is None or self.gate.last_on_at >= self.gate.last_off_at)
+            ):
+                self.gate.observed_changed_at = self.gate.last_on_at
+            else:
+                self.gate.observed_changed_at = fallback_changed
+            return self.gate.observed_changed_at
+        if self.gate.observed_stopped != stopped:
+            self.gate.observed_stopped = stopped
+            self.gate.observed_changed_at = now
+            return self.gate.observed_changed_at
+        if self.gate.observed_changed_at is None:
+            self.gate.observed_changed_at = fallback_changed
+        return self.gate.observed_changed_at
+
+    def boiler_snapshot(self) -> BoilerSnapshot:
+        st = self._state(CONF_CLIMATE)
+        if st is None or st.state in ("unavailable", "unknown"):
+            return BoilerSnapshot(False, None, None, None, None, None, False, None)
+        hvac, preset = self._parse_climate(st)
+        mode_changed_at = self._sync_boiler_observed(
+            self._boiler_stopped(hvac, preset), st.last_changed, dt_util.now()
+        )
         normal = self._state(CONF_SETPOINT_NORMAL)
         normal_val = to_float(normal.state) if normal else None
         readback_val = normal_val if preset is Preset.NORMAL else None
@@ -839,7 +902,7 @@ class FloorHeatingRuntime:
             setpoint_reported_at=readback_at,
             normal_setpoint_readback=normal_val,
             fault=fault,
-            mode_changed_at=st.last_changed,
+            mode_changed_at=mode_changed_at,
             burner_burning=burning,
             burner_since=burner.last_changed if burning else None,
         )

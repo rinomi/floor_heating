@@ -139,6 +139,10 @@ class GateState:
     pending: dict[str, Any] | None = None
     burn_defer_since: datetime | None = None
     """燃烧保护首次推迟停供的时间（X-32 从此计时）。"""
+    observed_stopped: bool | None = None
+    """最近一次观测到的锅炉有效停供状态（True=停供，False=供暖中）。"""
+    observed_changed_at: datetime | None = None
+    """观测到 observed_stopped 最近一次真实切换的时间。"""
 
     def prune(self, now: datetime) -> None:
         self.write_log = [t for t in self.write_log if now - t < WRITE_WINDOW]
@@ -156,6 +160,8 @@ class GateState:
             "consecutive_failures": self.consecutive_failures,
             "writes_paused": self.writes_paused,
             "burn_defer_since": iso(self.burn_defer_since),
+            "observed_stopped": self.observed_stopped,
+            "observed_changed_at": iso(self.observed_changed_at),
         }
 
     @classmethod
@@ -174,6 +180,10 @@ class GateState:
             consecutive_failures=int(data.get("consecutive_failures", 0)),
             writes_paused=bool(data.get("writes_paused", False)),
             burn_defer_since=ts(data.get("burn_defer_since")),
+            observed_stopped=(
+                None if data.get("observed_stopped") is None else bool(data["observed_stopped"])
+            ),
+            observed_changed_at=ts(data.get("observed_changed_at")),
         )
 
 
@@ -462,8 +472,12 @@ def record_outcome(
         state.consecutive_failures = 0
         if action.kind is ActionKind.HVAC_ON:
             state.last_on_at = now
+            state.observed_stopped = False
+            state.observed_changed_at = now
         elif action.kind is ActionKind.HVAC_OFF:
             state.last_off_at = now
+            state.observed_stopped = True
+            state.observed_changed_at = now
         return False
     state.consecutive_failures += 1
     if state.consecutive_failures >= MAX_CONSECUTIVE_FAILURES and not state.writes_paused:
