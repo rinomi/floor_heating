@@ -132,7 +132,7 @@ from .core.room import (
     SensorReading,
     SensorStatus,
 )
-from .core.schedule import ScheduleConfig, parse_time
+from .core.schedule import ScheduleConfig, morning_window_notice, parse_time
 from .core.series import coverage, gaps, grid, resample, to_bool, to_float
 from .storage import FloorHeatingStore, ThermalHistoryStore
 
@@ -187,6 +187,7 @@ class FloorHeatingRuntime:
         self._pending_timer: CALLBACK_TYPE | None = None
         self._alerts: dict[str, tuple[str, str]] = {}
         self._last_skip: str | None = None
+        self._last_morning_notice: str | None = None
         self._recovered_at: datetime | None = None
         self._last_valid_advice_at: datetime | None = None
         self._forecast: tuple[datetime, list[dict[str, Any]] | None] | None = None
@@ -272,6 +273,7 @@ class FloorHeatingRuntime:
             self.hass, self._midnight, hour=0, minute=0, second=1,
         ))
         self._unsubs.append(async_at_started(self.hass, self._started))
+        self._sync_morning_window_notice()
         self._refresh_view()
 
     async def async_stop(self) -> None:
@@ -469,6 +471,7 @@ class FloorHeatingRuntime:
         sig_changed = new_sig != self._known_room_sig
         self._known_room_sig = new_sig
         await self._save(now)
+        self._sync_morning_window_notice()
         self._refresh_view()
         if sig_changed:
             from .jobs import async_rebuild_thermal_model
@@ -476,6 +479,19 @@ class FloorHeatingRuntime:
             self._spawn(async_rebuild_thermal_model(self), "rebuild_model")
 
     # ---------------------------------------------------------------- 参数版本
+
+    def _sync_morning_window_notice(self) -> None:
+        msg = morning_window_notice(self.schedule)
+        if msg:
+            if msg != self._last_morning_notice:
+                self._notify_once("morning_window_invalid", "晨间时段未生效", msg)
+                self._last_morning_notice = msg
+        else:
+            if self._last_morning_notice is not None:
+                persistent_notification.async_dismiss(
+                    self.hass, self._notification_id("morning_window_invalid")
+                )
+            self._last_morning_notice = None
 
     async def _record_migration(self) -> None:
         migration = self.entry.options.get(CONF_PARAMS_MIGRATION)

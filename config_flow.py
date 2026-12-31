@@ -69,7 +69,7 @@ ENTITY_PARAM_KEYS: tuple[str, ...] = ("comfort_temp", "morning_temp", "sleep_tem
 PARAM_GROUPS: dict[str, tuple[str, ...]] = {
     "limits": ("flow_min", "flow_max"),
     "control": (
-        "comfort_tolerance", "arrival_grace", "sensor_stale_hours",
+        "morning_warmup_min", "comfort_tolerance", "arrival_grace", "sensor_stale_hours",
         "rinnai_min_write_interval", "rinnai_max_writes_per_day",
     ),
 }

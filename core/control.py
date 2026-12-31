@@ -21,6 +21,7 @@ from .schedule import (
     base_mode,
     last_scheduled_arrival,
     mode_target,
+    next_morning_warmup_window,
     next_rise,
     schedule_trajectory,
 )
@@ -229,6 +230,20 @@ def run_cycle(
     )
     cur_flow = inputs.boiler_flow if inputs.boiler_flow is not None else flow_min
 
+    warmup_window = (
+        None
+        if frozen
+        else next_morning_warmup_window(
+            now,
+            PLAN_HORIZON_STEPS,
+            schedule,
+            int(params["morning_warmup_min"]),
+            inputs.workday_fn,
+            inputs.home_today,
+            inputs.away_today,
+        )
+    )
+
     plan = policy.plan(
         mode_seq, target_seq, flow_min, flow_max,
         cur_heating=cur_heating,
@@ -238,6 +253,7 @@ def run_cycle(
         min_on_min=int(params["min_on_min"]),
         can_write_now=inputs.can_write_now,
         next_rise_info=rise,
+        morning_warmup_window=warmup_window,
     )
 
     # 目标与预热标签
@@ -317,7 +333,11 @@ def run_cycle(
             stop_reason = DemandStopReason.MODEL_COAST
     else:
         # 离家 / 睡眠模式（未处于预热）
-        if previous_demand is False and previous_reason is DemandStopReason.LOW_MODE and inputs.room > target.target:
+        if plan.morning_warmup:
+            demand = True
+            flow = flow_min
+            stop_reason = None
+        elif previous_demand is False and previous_reason is DemandStopReason.LOW_MODE and inputs.room > target.target:
             # 维持低目标停供回差，除非模型需要立即启动预热（已在上面转为 preheat->COMFORT）
             demand = False
             flow = flow_min
@@ -399,6 +419,7 @@ def run_cycle(
             "preset": "normal",
             "preheat_at": target.preheat_at.isoformat() if target.preheat_at else None,
             "arrival_at": arrival_at.isoformat() if arrival_at else None,
+            "morning_warmup": plan.morning_warmup,
             "safety_override": safety_override,
         },
     )

@@ -40,6 +40,7 @@ WEATHER_MAX_C = 45.0
 PREHEAT_LOOKAHEAD_H = 12
 MORNING_MAX_ABOVE_SLEEP_C = 1.0
 MORNING_DEFAULT_ABOVE_SLEEP_C = 0.5
+MORNING_WARMUP_EXTEND_MIN = 10
 
 
 @dataclass(frozen=True)
@@ -58,6 +59,7 @@ class ParamSpec:
 _SPECS: tuple[ParamSpec, ...] = (
     ParamSpec("comfort_temp", "P-01", "舒适目标室温", 20.5, "°C", 15.0, 30.0, 0.1),
     ParamSpec("morning_temp", "P-17", "晨间目标室温", 18.5, "°C", 15.0, 22.0, 0.1),
+    ParamSpec("morning_warmup_min", "P-18", "晨间短时暖地时长", 60, "min", 0, 120, 5, integer=True),
     ParamSpec("sleep_temp", "P-02", "睡眠目标室温", 18.0, "°C", 15.0, 21.0, 0.1),
     ParamSpec("away_temp", "P-03", "离家目标室温", 17.0, "°C", 15.0, 21.0, 0.1),
     # P-04~P-07（气候补偿曲线与积分）、P-10（常数回温速度）、P-14（曲线目标变化提示）已移除，编号不复用。

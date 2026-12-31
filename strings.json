@@ -80,6 +80,7 @@
         "description": "Normal preset is fixed for heating; the thermal model updates daily at 06:30 behind three safety guardrails. Configure comfort tolerances, sensor checks, and Rinnai write limits here. {details}",
         "data": {
           "outdoor_stop_enabled": "Stop heating via Outdoor preset",
+          "morning_warmup_min": "P-18 Morning floor warm-up duration (min)",
           "comfort_tolerance": "P-11 Arrival tolerance and overheat restart offset (°C)",
           "arrival_grace": "P-12 Full-target grace period (min)",
           "sensor_stale_hours": "P-13 Room reading unchanged → suspect (h)",
@@ -88,6 +89,7 @@
         },
         "data_description": {
           "outdoor_stop_enabled": "Stop by switching to Outdoor (frost-protection) preset and resume to Normal preset. Off = turn heating off.",
+          "morning_warmup_min": "Active only during short workday morning windows (sleep end to away start ≤ 2 h, with neither Home today nor Away today enabled). If heating stayed off overnight, warms the floor at the minimum flow temperature before wake-up and extends 10 min past sleep end (capped at away start) to prevent cold floors; set to 0 to disable.",
           "comfort_tolerance": "Allowed shortfall at arrival and restart offset after comfort overheating; default 0.5 °C.",
           "arrival_grace": "Grace period after target time to reach full target; default 60 min.",
           "sensor_stale_hours": "Room sensor reading unchanged for this long is masked and reported.",

@@ -988,6 +988,7 @@ class PlanResult:
     next_flow: int | None = None
     next_reason: str | None = None
     cost: float = 0.0
+    morning_warmup: bool = False
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -1006,6 +1007,7 @@ class PlanResult:
             "next_action": self.next_action,
             "next_flow": self.next_flow,
             "next_reason": self.next_reason,
+            "morning_warmup": self.morning_warmup,
         }
 
 
@@ -1071,6 +1073,7 @@ class ThermalPolicy:
         min_on_min: int = 30,
         can_write_now: bool = True,
         next_rise_info: tuple[datetime, Mode, float] | None = None,
+        morning_warmup_window: tuple[datetime, datetime] | None = None,
     ) -> PlanResult:
         """统一 12 小时轻量滚动优化（Mini-MPC）：兼顾准点达标、防过冲、节能与林内写限频。"""
         horizon = min(len(self.t_out_seq), len(mode_seq), len(target_seq), PLAN_HORIZON_STEPS)
@@ -1401,6 +1404,89 @@ class ThermalPolicy:
                 else:
                     next_reason = f"进入{mode_cn[mode_seq[best_stop_k]]}时段，预计停止供暖"
 
+        morning_warmup = False
+        if morning_warmup_window is not None:
+            w_start, w_end = morning_warmup_window
+            w_end_k = max(1, math.ceil((w_end - self.now) / GRID_STEP))
+            if w_start <= self.now < w_end:
+                if not want_heat:
+                    want_heat = True
+                    want_flow = flow_min
+                    morning_warmup = True
+                    preheating = False
+                    xf_w = self.state
+                    sim_steps = min(max(72, rise_idx or 0), horizon)
+                    for k in range(sim_steps):
+                        on_w = k < w_end_k
+                        d_k = self.d_est * math.exp(-k * DT / TAU_D_HOURS)
+                        xf_w = step(
+                            self.params, xf_w,
+                            self.duty if on_w else 0.0,
+                            float(flow_min) if on_w else 0.0,
+                            self.t_out_seq[k], self.sol_seq[k], d_k,
+                        )
+                        done = k + 1
+                        if done == 24:
+                            p2 = xf_w[1]
+                        elif done == 48:
+                            p4 = xf_w[1]
+                        elif done == 72:
+                            p6 = xf_w[1]
+                        if rise_idx is not None and done == rise_idx:
+                            p_arr = xf_w[1]
+                    if not cur_heating:
+                        next_action_at = self.now
+                        next_action = "start_heat"
+                        next_flow = flow_min
+                        next_reason = f"晨间短时暖地（至 {w_end.strftime('%H:%M')}），改善起床体感"
+                    elif cur_flow != flow_min:
+                        next_action_at = self.now
+                        next_action = "set_flow"
+                        next_flow = flow_min
+                        next_reason = (
+                            f"晨间短时暖地，建议出水温度调整为 {flow_min}°C（至 {w_end.strftime('%H:%M')}）"
+                        )
+                    else:
+                        next_action_at = w_end
+                        next_action = "stop_heat"
+                        next_flow = None
+                        next_reason = "晨间短时暖地结束，停止供暖"
+            elif self.now < w_start:
+                w_start_k = max(1, round((w_start - self.now) / GRID_STEP))
+                if not want_heat and (
+                    next_action != "start_heat"
+                    or next_action_at is None
+                    or next_action_at > w_start
+                ):
+                    next_action = "start_heat"
+                    next_action_at = w_start
+                    next_flow = flow_min
+                    next_reason = (
+                        f"晨间短时暖地（{w_start.strftime('%H:%M')}–{w_end.strftime('%H:%M')}），"
+                        "改善起床体感"
+                    )
+                    if w_start_k < min(72, horizon):
+                        xf_w = self.state
+                        sim_steps = min(max(72, rise_idx or 0), horizon)
+                        for k in range(sim_steps):
+                            on_w = w_start_k <= k < w_end_k
+                            d_k = self.d_est * math.exp(-k * DT / TAU_D_HOURS)
+                            xf_w = step(
+                                self.params, xf_w,
+                                self.duty if on_w else 0.0,
+                                float(flow_min) if on_w else 0.0,
+                                self.t_out_seq[k], self.sol_seq[k], d_k,
+                            )
+                            done = k + 1
+                            if done == 24:
+                                p2 = xf_w[1]
+                            elif done == 48:
+                                p4 = xf_w[1]
+                            elif done == 72:
+                                p6 = xf_w[1]
+                            if rise_idx is not None and done == rise_idx:
+                                p_arr = xf_w[1]
+
         arr_at = next_rise_info[0] if next_rise_info else None
         arr_mode = next_rise_info[1] if next_rise_info else None
         arr_goal = next_rise_info[2] if next_rise_info else None
@@ -1421,4 +1507,5 @@ class ThermalPolicy:
             next_flow=next_flow,
             next_reason=next_reason,
             cost=round(best_cost, 4),
+            morning_warmup=morning_warmup,
         )

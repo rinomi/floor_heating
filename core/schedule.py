@@ -4,10 +4,10 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import date, datetime, time, timedelta
+from datetime import date, datetime, time, timedelta, tzinfo
 
 from .models import Mode
-from .params import PREHEAT_LOOKAHEAD_H
+from .params import MORNING_WARMUP_EXTEND_MIN, PREHEAT_LOOKAHEAD_H
 from .series import GRID_STEP
 
 MORNING_MAX_MINUTES = 120
@@ -37,14 +37,93 @@ def in_window(t: time, start: time, end: time) -> bool:
     return t >= start or t < end
 
 
-def _is_short_morning_window(cfg: ScheduleConfig) -> bool:
-    """睡眠结束至工作日离家开始之间是否构成短晨间窗口（≤ 2 小时）。"""
-    if cfg.sleep_end >= cfg.away_start:
-        return False
-    gap = (cfg.away_start.hour * 60 + cfg.away_start.minute) - (
+def morning_window_minutes(cfg: ScheduleConfig) -> int:
+    """睡眠结束至工作日离家开始的分钟差（可为负、0 或正数）。"""
+    return (cfg.away_start.hour * 60 + cfg.away_start.minute) - (
         cfg.sleep_end.hour * 60 + cfg.sleep_end.minute
     )
-    return gap <= MORNING_MAX_MINUTES
+
+
+def is_short_morning_window(cfg: ScheduleConfig) -> bool:
+    """睡眠结束至工作日离家开始之间是否构成短晨间窗口（0 < 间隔 ≤ 2 小时）。"""
+    return 0 < morning_window_minutes(cfg) <= MORNING_MAX_MINUTES
+
+
+def _is_short_morning_window(cfg: ScheduleConfig) -> bool:
+    """兼容旧内部名称。"""
+    return is_short_morning_window(cfg)
+
+
+def morning_window_notice(cfg: ScheduleConfig) -> str | None:
+    """当晨间时段配置无效或超过 2 小时上限时，返回面向用户的中文提示。"""
+    gap = morning_window_minutes(cfg)
+    if gap <= 0:
+        return (
+            f"当前「睡眠结束」（{cfg.sleep_end.strftime('%H:%M')}）不早于"
+            f"「工作日离家开始」（{cfg.away_start.strftime('%H:%M')}），短晨间窗口未生效，"
+            "晨间目标室温与晨间短时暖地均不会触发。"
+        )
+    if gap > MORNING_MAX_MINUTES:
+        hours, mins = divmod(gap, 60)
+        span = f"{hours} 小时" if mins == 0 else f"{hours} 小时 {mins} 分钟"
+        return (
+            f"当前「睡眠结束」（{cfg.sleep_end.strftime('%H:%M')}）至"
+            f"「工作日离家开始」（{cfg.away_start.strftime('%H:%M')}）间隔 {span}，"
+            f"超过 {MORNING_MAX_MINUTES // 60} 小时上限。工作日早晨将按舒适目标运行，"
+            "晨间目标室温与晨间短时暖地均不会触发。"
+        )
+    return None
+
+
+def morning_warmup_window_for_day(
+    day: date,
+    tz: tzinfo | None,
+    cfg: ScheduleConfig,
+    warmup_min: int,
+    workday_fn: Callable[[date], bool | None],
+    home_today: bool,
+    away_today: bool,
+    today: date,
+) -> tuple[datetime, datetime] | None:
+    """计算指定日期的工作日晨间短时暖地窗口 [start_dt, end_dt)。"""
+    if warmup_min <= 0 or not is_short_morning_window(cfg):
+        return None
+    if away_today and day == today:
+        return None
+    if workday_fn(day) is not True or (home_today and day == today):
+        return None
+    sleep_end_dt = datetime.combine(day, cfg.sleep_end, tzinfo=tz)
+    away_start_dt = datetime.combine(day, cfg.away_start, tzinfo=tz)
+    end_dt = min(sleep_end_dt + timedelta(minutes=MORNING_WARMUP_EXTEND_MIN), away_start_dt)
+    start_dt = end_dt - timedelta(minutes=warmup_min)
+    return (start_dt, end_dt)
+
+
+def next_morning_warmup_window(
+    now: datetime,
+    horizon_steps: int,
+    cfg: ScheduleConfig,
+    warmup_min: int,
+    workday_fn: Callable[[date], bool | None],
+    home_today: bool,
+    away_today: bool,
+) -> tuple[datetime, datetime] | None:
+    """返回未来 horizon_steps 步内第一个尚未结束的晨间短时暖地窗口。"""
+    if warmup_min <= 0 or not is_short_morning_window(cfg):
+        return None
+    horizon_end = now + GRID_STEP * horizon_steps
+    today = now.date()
+    day = today
+    while day <= horizon_end.date():
+        window = morning_warmup_window_for_day(
+            day, now.tzinfo, cfg, warmup_min, workday_fn, home_today, away_today, today
+        )
+        if window is not None:
+            start_dt, end_dt = window
+            if end_dt > now and start_dt < horizon_end:
+                return window
+        day += timedelta(days=1)
+    return None
 
 
 def base_mode(
