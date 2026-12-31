@@ -18,7 +18,7 @@ from typing import Any
 from homeassistant.components import logbook, persistent_notification
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import CALLBACK_TYPE, Context, Event, EventStateChangedData, HomeAssistant, State, callback
-from homeassistant.exceptions import ConfigEntryNotReady
+from homeassistant.exceptions import ConfigEntryNotReady, HomeAssistantError
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.event import (
@@ -438,6 +438,15 @@ class FloorHeatingRuntime:
         return value is True
 
     async def async_set_switch(self, key: str, on: bool) -> None:
+        if key == SWITCH_HOME_TODAY and on:
+            workday_entity = self.entity(CONF_WORKDAY)
+            st = self.hass.states.get(workday_entity) if workday_entity else None
+            is_workday = to_bool(st.state) if st else None
+            if is_workday is False:
+                self._dispatch()
+                raise HomeAssistantError(
+                    "今天是节假日（非工作日），「工作日休假」仅在工作日生效，本次操作无效。"
+                )
         was = self.switch_on(key)
         switches = self.store.data.get("switches")
         if not isinstance(switches, dict):

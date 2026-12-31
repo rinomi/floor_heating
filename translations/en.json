@@ -3,7 +3,7 @@
     "step": {
       "user": {
         "title": "Floor heating boiler control",
-        "description": "Pure thermal-model control (2-state grey-box RC model + mild disturbance observer + 12 h hourly weather forecast + receding-horizon Mini-MPC). The integration writes to the boiler only after the initial thermal model is fitted (≥3 days history), Heating season is on, and Pause automatic control is off.\n\n**3 required fields**: boiler heating climate, normal-mode setpoint readback, and outdoor temperature. Everything else is optional.\n\nHeating season, Pause automatic control, Home today, Away today, and Daily auto-update model are created as switch entities (`switch.floor_heating_*`).",
+        "description": "Pure thermal-model control (2-state grey-box RC model + mild disturbance observer + 12 h hourly weather forecast + receding-horizon Mini-MPC). The integration writes to the boiler only after the initial thermal model is fitted (≥3 days history), Heating season is on, and Pause automatic control is off.\n\n**3 required fields**: boiler heating climate, normal-mode setpoint readback, and outdoor temperature. Everything else is optional.\n\nHeating season, Pause automatic control, Workday leave, Away today, and Daily auto-update model are created as switch entities (`switch.floor_heating_*`).",
         "data": {
           "climate_entity": "Boiler heating climate (required)",
           "setpoint_normal_entity": "Normal-mode flow setpoint readback (required)",
@@ -89,7 +89,7 @@
         },
         "data_description": {
           "outdoor_stop_enabled": "Stop by switching to Outdoor (frost-protection) preset and resume to Normal preset. Off = turn heating off.",
-          "morning_warmup_min": "Active only during short workday morning windows (sleep end to away start ≤ 2 h, with neither Home today nor Away today enabled). If heating stayed off overnight, warms the floor at the minimum flow temperature before wake-up and extends 10 min past sleep end (capped at away start) to prevent cold floors; set to 0 to disable.",
+          "morning_warmup_min": "Active only during short workday morning windows (sleep end to away start ≤ 2 h, with neither Workday leave nor Away today enabled). If heating stayed off overnight, warms the floor at the minimum flow temperature before wake-up and extends 10 min past sleep end (capped at away start) to prevent cold floors; set to 0 to disable.",
           "comfort_tolerance": "Allowed shortfall at arrival and restart offset after comfort overheating; default 0.5 °C.",
           "arrival_grace": "Grace period after target time to reach full target; default 60 min.",
           "sensor_stale_hours": "Room sensor reading unchanged for this long is masked and reported.",
@@ -316,7 +316,7 @@
         "name": "Pause automatic control"
       },
       "home_today": {
-        "name": "Home today"
+        "name": "Workday leave"
       },
       "away_today": {
         "name": "Away today"

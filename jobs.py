@@ -523,8 +523,8 @@ async def _build_report(runtime: FloorHeatingRuntime, now: datetime, start: date
         "window_frozen": ("开窗冻结", "", "本集成状态"),
         "season": ("采暖季总控", "", "本集成开关"),
         "manual": ("暂停自动控制", "", "本集成开关"),
-        "home_today": ("今天在家", "", "本集成开关（零点自动关闭）"),
-        "away_today": ("今天离家", "", "本集成开关（零点自动关闭，与今天在家互斥）"),
+        "home_today": ("工作日休假", "", "本集成开关（零点自动关闭，仅工作日生效）"),
+        "away_today": ("今天离家", "", "本集成开关（零点自动关闭，与工作日休假互斥）"),
     }
     for key, (name, unit, kind) in own_labels.items():
         specs.append((name, own.get(key), unit, kind, False))

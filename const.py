@@ -50,7 +50,7 @@ SWITCH_MODEL_UPDATE: Final = "auto_tune"
 SWITCH_LABELS: Final = {
     SWITCH_SEASON: "采暖季总控",
     SWITCH_MANUAL: "暂停自动控制",
-    SWITCH_HOME_TODAY: "今天在家",
+    SWITCH_HOME_TODAY: "工作日休假",
     SWITCH_AWAY_TODAY: "今天离家",
     SWITCH_MODEL_UPDATE: "每日自动更新模型",
 }
