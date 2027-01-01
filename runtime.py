@@ -1235,12 +1235,16 @@ class FloorHeatingRuntime:
                 self.view["thermal"] = {
                     "plan": cycle.details,
                     "decision": cycle.decision_summary(),
+                    "next_control": cycle.next_control.as_dict(),
                     "state": obs_view,
                 }
-                # 记录每 30 分钟的决策计划预测（供次日新口径评分，仅在非手动暂停或观察期有模型时记录）
+                # 记录每 30 分钟的决策计划预测（仅在未被保护层覆写启停时写入，避免污染模型在线评估）
                 if (
-                    self._last_plan_logged_at is None
-                    or now - self._last_plan_logged_at >= PLAN_PREDICTION_INTERVAL
+                    cycle.advice.heat_demand == cycle.plan.heat_demand
+                    and (
+                        self._last_plan_logged_at is None
+                        or now - self._last_plan_logged_at >= PLAN_PREDICTION_INTERVAL
+                    )
                 ):
                     self._last_plan_logged_at = now
                     self.store.add_plan_prediction({
@@ -1699,35 +1703,37 @@ class FloorHeatingRuntime:
                 "next_flow": None,
                 "reason": "采暖季总控已关闭",
             }
-        plan = (self.view.get("thermal") or {}).get("plan")
-        if not plan:
+        thermal_view = self.view.get("thermal") or {}
+        nc = thermal_view.get("next_control")
+        if not nc:
             return "等待热模型规划", {
                 "next_action_at": None,
                 "next_action": None,
                 "next_flow": None,
                 "reason": None,
             }
+        decision = thermal_view.get("decision") or {}
         prefix = "暂停中 · " if self.status == STATUS_MANUAL else ""
-        next_at_raw = plan.get("next_action_at")
-        next_action = plan.get("next_action")
-        next_flow = plan.get("next_flow")
-        reason = plan.get("next_reason")
+        next_at_raw = nc.get("next_action_at")
+        next_action = nc.get("next_action")
+        next_flow = nc.get("next_flow")
+        reason = nc.get("reason")
         if not next_at_raw or not next_action:
-            heat_demand = plan.get("heat_demand")
+            heat_demand = decision.get("heat_demand")
             if heat_demand is True:
-                flow = plan.get("flow")
+                flow = decision.get("flow")
                 text = (
                     f"{prefix}暂继续供暖 {flow}°C（随室温动态调整）"
                     if flow is not None
                     else f"{prefix}暂继续供暖（随室温动态调整）"
                 )
-                idle_reason = "按当前预测暂无需启停或调温，系统每 10 分钟随室温与预报重新评估"
+                idle_reason = reason or "按当前预测暂无需启停或调温，系统每 10 分钟随室温与预报重新评估"
             elif heat_demand is False:
                 text = f"{prefix}暂保持停供（随室温动态调整）"
-                idle_reason = "按当前预测暂无需恢复供暖，系统每 10 分钟随室温与预报重新评估"
+                idle_reason = reason or "按当前预测暂无需恢复供暖，系统每 10 分钟随室温与预报重新评估"
             else:
                 text = f"{prefix}暂无需调整（每 10 分钟动态评估）"
-                idle_reason = "按当前预测暂无需启停或调温，系统每 10 分钟随室温与预报重新评估"
+                idle_reason = reason or "按当前预测暂无需启停或调温，系统每 10 分钟随室温与预报重新评估"
             return text[:250], {
                 "next_action_at": None,
                 "next_action": None,

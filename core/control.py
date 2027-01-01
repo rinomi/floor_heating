@@ -167,6 +167,24 @@ class CycleInputs:
     can_write_now: bool = True
 
 
+@dataclass(frozen=True)
+class NextControl:
+    """经过全部保护层结算后的唯一最终调控预告。"""
+
+    at: datetime | None = None
+    action: str | None = None
+    flow: int | None = None
+    reason: str | None = None
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "next_action_at": self.at.isoformat() if self.at else None,
+            "next_action": self.action,
+            "next_flow": self.flow,
+            "reason": self.reason,
+        }
+
+
 @dataclass
 class CycleResult:
     advice: Advice
@@ -176,6 +194,7 @@ class CycleResult:
     window_reason: str | None
     safety_override: str | None = None
     details: dict[str, Any] = field(default_factory=dict)
+    next_control: NextControl = field(default_factory=NextControl)
 
     def decision_summary(self) -> dict[str, Any]:
         return {
@@ -423,7 +442,78 @@ def run_cycle(
             "safety_override": safety_override,
         },
     )
-    return CycleResult(advice, new_state, target, plan, window_reason, safety_override, plan.as_dict())
+    next_control = _resolve_next_control(
+        now=now,
+        plan=plan,
+        demand=demand,
+        flow=flow,
+        cur_heating=cur_heating,
+        cur_flow=cur_flow,
+        stop_reason=stop_reason,
+        comfort_overheat=comfort_overheat,
+        safety_override=safety_override,
+        target=target,
+        comfort_tolerance=params["comfort_tolerance"],
+    )
+    return CycleResult(
+        advice, new_state, target, plan, window_reason, safety_override, plan.as_dict(), next_control
+    )
+
+
+def _resolve_next_control(
+    now: datetime,
+    plan: PlanResult,
+    demand: bool,
+    flow: int,
+    cur_heating: bool,
+    cur_flow: int,
+    stop_reason: DemandStopReason | None,
+    comfort_overheat: bool,
+    safety_override: str | None,
+    target: TargetResult,
+    comfort_tolerance: float,
+) -> NextControl:
+    """单一收口函数：若保护层覆写了规划结果，则以最终决策为准生成自洽的调控预告。"""
+    overridden = (demand != plan.heat_demand) or (demand and flow != plan.flow)
+    if not overridden:
+        return NextControl(
+            at=plan.next_action_at,
+            action=plan.next_action,
+            flow=plan.next_flow,
+            reason=plan.next_reason,
+        )
+
+    if demand and not cur_heating:
+        reason = safety_override or (
+            "舒适过热观察中，先恢复最低出水温度" if comfort_overheat else "按当前保护策略恢复供暖"
+        )
+        return NextControl(at=now, action="start_heat", flow=flow, reason=reason)
+    if not demand and cur_heating:
+        if stop_reason is DemandStopReason.COMFORT_OVERHEAT:
+            reason = "舒适过热保护，停止供暖"
+        elif stop_reason is DemandStopReason.LOW_MODE:
+            reason = f"当前时段室温高于目标 {target.target:.1f}°C，停止供暖"
+        else:
+            reason = "按当前保护策略停止供暖"
+        return NextControl(at=now, action="stop_heat", flow=None, reason=reason)
+    if demand and cur_heating and flow != cur_flow:
+        reason = safety_override or (
+            "舒适过热保护，先降回最低档观察" if comfort_overheat else f"按当前保护策略调整为 {flow}°C"
+        )
+        return NextControl(at=now, action="set_flow", flow=flow, reason=reason)
+
+    # 最终决策与当前锅炉状态已一致，不再误报规划层的旧动作
+    if stop_reason is DemandStopReason.COMFORT_OVERHEAT:
+        idle_reason = f"舒适过热停供保护中，待室温回落至 {target.target - comfort_tolerance:.1f}°C 以下恢复"
+    elif stop_reason is DemandStopReason.LOW_MODE:
+        idle_reason = f"当前时段室温高于目标 {target.target:.1f}°C，保持停供"
+    elif safety_override:
+        idle_reason = safety_override
+    elif comfort_overheat and demand:
+        idle_reason = "舒适过热观察中，暂维持最低出水温度"
+    else:
+        idle_reason = "按当前保护策略维持现有状态"
+    return NextControl(at=None, action=None, flow=None, reason=idle_reason)
 
 
 def fallback_advice(now: datetime, param_version: str, reason: str, boiler_state: dict[str, Any]) -> Advice:
